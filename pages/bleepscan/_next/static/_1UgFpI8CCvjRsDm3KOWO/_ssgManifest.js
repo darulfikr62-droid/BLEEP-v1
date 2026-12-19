@@ -1,0 +1,1 @@
+self.__SSG_MANIFEST=new Set(["\u002Faddress\u002F[address]","\u002Fblocks\u002F[height]","\u002Finterchain\u002F[id]","\u002Ftransactions\u002F[hash]"]);self.__SSG_MANIFEST_CB&&self.__SSG_MANIFEST_CB()
