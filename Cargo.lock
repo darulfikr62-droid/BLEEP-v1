@@ -1580,6 +1580,7 @@ dependencies = [
  "rand 0.8.6",
  "rayon",
  "reqwest",
+ "rpassword",
  "rocksdb",
  "serde",
  "serde_json",

@@ -3,7 +3,7 @@ use bleep_wallet_core::wallet::WalletManager;
 use std::{
     io::{Read, Write},
     net::{TcpListener, TcpStream},
-    process::Command,
+    process::{Command, Stdio},
     thread,
     time::{Duration, Instant},
 };
@@ -20,6 +20,7 @@ fn cli_mnemonic_round_trip_restores_a_signing_wallet() {
         .args(["wallet", "create"])
         .env("HOME", &created_home)
         .env("BLEEP_WALLET_PASSWORD", "test-wallet-password")
+        .env("BLEEP_NETWORK_MODE", "testnet")
         .env("BLEEP_RPC", "http://127.0.0.1:1")
         .output()
         .expect("run CLI wallet create");
@@ -36,13 +37,20 @@ fn cli_mnemonic_round_trip_restores_a_signing_wallet() {
         .trim()
         .to_owned();
 
-    let import_output = Command::new(env!("CARGO_BIN_EXE_bleep-cli"))
-        .args(["wallet", "import", &phrase])
+    let mut import_child = Command::new(env!("CARGO_BIN_EXE_bleep-cli"))
+        .args(["wallet", "import", "--stdin"])
         .env("HOME", &restored_home)
         .env("BLEEP_WALLET_PASSWORD", "test-wallet-password")
+        .env("BLEEP_NETWORK_MODE", "testnet")
         .env("BLEEP_RPC", "http://127.0.0.1:1")
-        .output()
-        .expect("run CLI wallet import");
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn CLI wallet import");
+    import_child.stdin.take().unwrap().write_all(format!("{phrase}\n\n").as_bytes())
+        .expect("write mnemonic phrase and empty passphrase to protected stdin");
+    let import_output = import_child.wait_with_output().expect("wait for CLI wallet import");
     assert!(
         import_output.status.success(),
         "wallet import failed: {}",
@@ -80,7 +88,9 @@ fn cli_mnemonic_round_trip_restores_a_signing_wallet() {
                 .unwrap();
             let request = read_http_request(&mut stream);
             let request_text = String::from_utf8_lossy(&request);
-            let (status, body) = if request_text.starts_with("GET /rpc/tx/nonce/") {
+            let (status, body) = if request_text.starts_with("GET /rpc/health ") {
+                ("200 OK", r#"{"status":"healthy","chain_id":"BLEEP-Testnet"}"#.to_string())
+            } else if request_text.starts_with("GET /rpc/tx/nonce/") {
                 ("200 OK", r#"{"nonce":0}"#.to_string())
             } else if request_text.starts_with("POST /rpc/tx ") {
                 assert!(request_text
@@ -89,6 +99,8 @@ fn cli_mnemonic_round_trip_restores_a_signing_wallet() {
                 let body_start = request.windows(4).position(|w| w == b"\r\n\r\n").unwrap() + 4;
                 let tx: ZKTransaction = serde_json::from_slice(&request[body_start..]).unwrap();
                 assert!(tx.sender.starts_with("BLEEP2"));
+                assert_eq!(tx.chain_id, "BLEEP-Testnet");
+                assert!(bleep_crypto::validate_account_address(&tx.receiver).is_ok());
                 assert!(tx.verify_account_authorization());
                 (
                     "200 OK",
@@ -116,11 +128,16 @@ fn cli_mnemonic_round_trip_restores_a_signing_wallet() {
         panic!("timed out waiting for CLI transaction requests");
     });
 
+    let recipient = format!("BLEEP2{}", "00".repeat(20));
     let tx_output = Command::new(env!("CARGO_BIN_EXE_bleep-cli"))
-        .args(["tx", "send", "BLEEP2recipient", "123"])
+        .args(["tx", "send"])
+        .arg(&recipient)
+        .arg("123")
         .env("HOME", &restored_home)
         .env("BLEEP_WALLET_PASSWORD", "test-wallet-password")
         .env("BLEEP_JWT_TOKEN", "test-session")
+        .env("BLEEP_NETWORK_MODE", "testnet")
+        .env_remove("BLEEP_CHAIN_ID")
         .env("BLEEP_RPC", rpc)
         .output()
         .expect("run CLI transaction send");

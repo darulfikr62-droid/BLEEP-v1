@@ -20,6 +20,7 @@ pub use pq_crypto::*;
 pub use tx_signer::{
     account_address_matches_public_key, derive_account_address, derive_account_address_v2,
     generate_tx_keypair, sign_tx_payload, sign_tx_payload_for_address, sign_tx_payload_v2,
+    validate_account_address,
     tx_payload, verify_tx_signature, verify_tx_signature_for_address, verify_tx_signature_v2,
     DEFAULT_CHAIN_ID,
 };

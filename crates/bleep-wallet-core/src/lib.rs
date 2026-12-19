@@ -1,16 +1,11 @@
 pub mod wallet;
 pub mod wallet_core;
 
-/// Initializes the BLEEP wallet core services.
-/// Sets up quantum-secure key management, transaction handling, and state synchronization.
+/// Initializes wallet-module startup diagnostics.
 ///
-/// # Returns
-/// * `Result<(), Box<dyn std::error::Error>>` - Success or initialization error
+/// Wallet key stores are opened on demand by [`wallet::WalletManager`]; this
+/// hook does not create keys, contact a node, or initialize a network service.
 pub fn init_wallet_services() -> Result<(), Box<dyn std::error::Error>> {
-    use log::info;
-
-    // Wallet services are initialized via the wallet_core module
-    // This function serves as the startup hook for wallet subsystem
-    info!("Wallet core services initialized with quantum-secure key management");
+    log::info!("Wallet APIs ready; wallet storage is initialized on demand");
     Ok(())
 }

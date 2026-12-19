@@ -36,9 +36,12 @@ pub const SEED_LEN: usize = 64;
 /// `passphrase` — optional BIP-39 passphrase (empty string = no passphrase).
 ///
 /// Returns a 64-byte seed on success, or an error string.
-pub fn mnemonic_to_seed(mnemonic: &str, passphrase: &str) -> Result<[u8; SEED_LEN], String> {
+pub fn mnemonic_to_seed(
+    mnemonic: &str,
+    passphrase: &str,
+) -> Result<Zeroizing<[u8; SEED_LEN]>, String> {
     let mnemonic = Mnemonic::parse(mnemonic).map_err(|error| error.to_string())?;
-    Ok(mnemonic.to_seed(passphrase))
+    Ok(Zeroizing::new(mnemonic.to_seed(passphrase)))
 }
 
 /// Validate a mnemonic phrase (basic structural check).
@@ -52,11 +55,11 @@ pub fn validate_mnemonic(mnemonic: &str) -> Result<(), String> {
 }
 
 /// Generate a standard 24-word BIP-39 recovery phrase from fresh OS entropy.
-pub fn generate_mnemonic() -> Result<String, String> {
+pub fn generate_mnemonic() -> Result<Zeroizing<String>, String> {
     let mut entropy = Zeroizing::new([0u8; 32]);
     OsRng.fill_bytes(entropy.as_mut());
     Mnemonic::from_entropy_in(Language::English, entropy.as_ref())
-        .map(|mnemonic| mnemonic.to_string())
+        .map(|mnemonic| Zeroizing::new(mnemonic.to_string()))
         .map_err(|error| error.to_string())
 }
 
@@ -65,9 +68,12 @@ pub fn generate_mnemonic() -> Result<String, String> {
 /// Calls `mnemonic_to_seed` and returns the first 32 bytes of the 64-byte output.
 /// The returned bytes are key-derivation input, not a signing key. Version-2
 /// mnemonic wallets use them to derive an SLH-DSA keypair.
-pub fn mnemonic_to_bleep_seed(mnemonic: &str, passphrase: &str) -> Result<[u8; 32], String> {
-    let full = Zeroizing::new(mnemonic_to_seed(mnemonic, passphrase)?);
-    let mut seed = [0u8; 32];
+pub fn mnemonic_to_bleep_seed(
+    mnemonic: &str,
+    passphrase: &str,
+) -> Result<Zeroizing<[u8; 32]>, String> {
+    let full = mnemonic_to_seed(mnemonic, passphrase)?;
+    let mut seed = Zeroizing::new([0u8; 32]);
     seed.copy_from_slice(&full[..32]);
     Ok(seed)
 }

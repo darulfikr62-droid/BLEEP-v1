@@ -305,7 +305,7 @@ fn presign(
         nonces[sender_index] = nonces[sender_index]
             .checked_add(1)
             .context("sender nonce overflow")?;
-        let receiver = format!("BLEEP1TPS{:032x}", index as u128 + now_ms());
+        let receiver = format!("BLEEP1{:040x}", index as u128 + now_ms());
         let fee = bleep_core::transaction::MIN_TRANSACTION_FEE;
         let payload = tx_payload_v2(
             chain_id,
@@ -926,6 +926,10 @@ mod tests {
         assert_ne!(prepared[0].2, prepared[1].2);
         for (request, sender, _, inclusion_hash) in prepared {
             let transaction: Value = serde_json::from_slice(&request).expect("request JSON");
+            assert!(bleep_crypto::validate_account_address(
+                transaction["receiver"].as_str().unwrap()
+            )
+            .is_ok());
             let signature = STANDARD
                 .decode(
                     transaction["signature"]

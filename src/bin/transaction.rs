@@ -20,12 +20,26 @@ fn main() {
 fn submit_transaction() -> Result<(), Box<dyn Error>> {
     let args: Vec<String> = env::args().collect();
     if args.len() < 3 {
-        println!("Usage: transaction <recipient> <amount>");
+        println!("Usage: transaction <canonical-BLEEP-address> <positive-amount-in-base-units>");
         return Ok(());
     }
     let recipient = &args[1];
     let amount: u64 = args[2].parse()?;
+    if amount == 0 {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "Transaction amount must be greater than zero",
+        )
+        .into());
+    }
+    bleep_crypto::validate_account_address(recipient).map_err(|error| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("Invalid recipient address: {error}"),
+        )
+    })?;
 
+    info!("Offline-only demo: the signing key is ephemeral and is not persisted.");
     let quantum_secure = QuantumSecure::keygen();
     let tx = ZKTransaction::new("bleep:sender", recipient, amount, &quantum_secure);
 
@@ -35,9 +49,10 @@ fn submit_transaction() -> Result<(), Box<dyn Error>> {
     }
 
     info!(
-        "📝 Transaction signed and verified: {} -> {} for {}",
-        "bleep:sender", recipient, amount
+        "📝 Offline signature verified for placeholder sender bleep:sender -> {} for {}",
+        recipient, amount
     );
-    println!("📤 Transaction ready: {:?}", tx);
+    println!("⚠️ Offline demo only: this uses an ephemeral key and placeholder sender; it is not network-admissible and is never submitted.");
+    println!("Demo transaction: {:?}", tx);
     Ok(())
 }

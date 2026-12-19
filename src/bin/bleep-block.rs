@@ -34,7 +34,8 @@ async fn run_block_module() -> Result<(), Box<dyn Error>> {
     let sender = derive_account_address(&public_key);
     let timestamp = chrono::Utc::now().timestamp().max(0) as u64;
     let fee = bleep_core::transaction::MIN_TRANSACTION_FEE;
-    let payload = tx_payload_v2(DEFAULT_CHAIN_ID, &sender, "bob", 42, fee, timestamp, 0);
+    let receiver = format!("BLEEP1{}", "00".repeat(20));
+    let payload = tx_payload_v2(DEFAULT_CHAIN_ID, &sender, &receiver, 42, fee, timestamp, 0);
     let signature = sign_tx_payload(&payload, &secret_key)?;
     let mut signed_bytes = public_key;
     signed_bytes.extend_from_slice(&signature);
@@ -42,7 +43,7 @@ async fn run_block_module() -> Result<(), Box<dyn Error>> {
         version: 2,
         chain_id: DEFAULT_CHAIN_ID.to_string(),
         sender: sender.clone(),
-        receiver: "bob".to_string(),
+        receiver,
         amount: 42,
         fee,
         timestamp,

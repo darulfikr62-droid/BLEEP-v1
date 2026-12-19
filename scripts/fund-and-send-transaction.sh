@@ -6,13 +6,14 @@ RPC="${BLEEP_RPC:-http://127.0.0.1:8545}"
 
 function usage() {
   cat <<EOF
-Usage: $0 --to <BLEEP_ADDRESS> --amount <BLEEP_AMOUNT>
+Usage: $0 --to <BLEEP_ADDRESS> --amount <INTEGER_BASE_UNITS>
 
 Environment:
-  BLEEP_RPC   RPC endpoint (default: http://127.0.0.1:8545)
+  BLEEP_RPC        RPC endpoint (default: http://127.0.0.1:8545)
+  BLEEP_JWT_TOKEN  Server-issued session token for transaction submission
 
-Example:
-  $0 --to BLEEP1a3f7b2c9d4e8f1a0b5c6d7e9f2a3b4c5d6e7f8 --amount 100
+Example (1 BLEEP = 100,000,000 base units):
+  $0 --to BLEEP20000000000000000000000000000000000000000 --amount 100000000
 EOF
   exit 1
 }
@@ -86,9 +87,9 @@ else
 fi
 
 # Send the transaction
-# Usage: bleep-cli tx send <TO> <AMOUNT>  (positional, no flags)
+# The CLI takes an integer amount in BLEEP base units.
 echo ""
-echo "Sending $AMOUNT BLEEP → $TO ..."
+echo "Sending $AMOUNT base units → $TO ..."
 RESULT=$("$BIN" tx send "$TO" "$AMOUNT")
 echo "$RESULT"
 

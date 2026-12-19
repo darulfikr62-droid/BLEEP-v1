@@ -1,7 +1,8 @@
 use crate::block::{SPHINCS_PK_LEN, SPHINCS_SIG_LEN};
 use crate::transaction::{
-    compact_transaction_size, configured_pool_limits, pending_admission_allowed, transaction_size,
-    ZKTransaction, MAX_POOL_BYTES, MAX_TRANSACTION_BYTES, MIN_TRANSACTION_FEE,
+    compact_transaction_size, configured_pool_limits, pending_admission_allowed,
+    transaction_execution_receiver, transaction_size, ZKTransaction, MAX_POOL_BYTES,
+    MAX_TRANSACTION_BYTES, MIN_TRANSACTION_FEE,
 };
 use bleep_state::state_manager::StateManager;
 use parking_lot::Mutex as StateMutex;
@@ -97,6 +98,16 @@ impl Mempool {
         }
         if transaction.sender == transaction.receiver {
             log::error!("Transaction validation failed: sender cannot equal receiver");
+            return false;
+        }
+        if transaction_execution_receiver(
+            &transaction.sender,
+            &transaction.receiver,
+            transaction.timestamp,
+        )
+        .is_err()
+        {
+            log::error!("Transaction validation failed: invalid recipient address or execution target");
             return false;
         }
         if transaction.chain_id != self.chain_id {
@@ -320,11 +331,16 @@ mod tests {
     fn signed_transaction(receiver: &str, amount: u64, nonce: u64) -> ZKTransaction {
         let (public_key, secret_key) = generate_tx_keypair();
         let sender = bleep_crypto::derive_account_address(&public_key);
+        let receiver = if bleep_crypto::validate_account_address(receiver).is_ok() {
+            receiver.to_owned()
+        } else {
+            format!("BLEEP1{}", "00".repeat(20))
+        };
         let chain_id = bleep_crypto::DEFAULT_CHAIN_ID.to_string();
         let timestamp = chrono::Utc::now().timestamp().max(0) as u64;
         let fee = MIN_TRANSACTION_FEE;
         let payload = bleep_crypto::tx_signer::tx_payload_v2(
-            &chain_id, &sender, receiver, amount, fee, timestamp, nonce,
+            &chain_id, &sender, &receiver, amount, fee, timestamp, nonce,
         );
         let signature = sign_tx_payload(&payload, &secret_key).expect("sign transaction");
         let mut signed_bytes = public_key;
@@ -369,6 +385,38 @@ mod tests {
         let mut transaction = signed_transaction("recipient", 10, 0);
         fund(&mempool, &transaction);
         *transaction.signature.last_mut().unwrap() ^= 1;
+        assert!(!mempool.add_transaction(transaction).await);
+    }
+
+    #[tokio::test]
+    async fn mempool_rejects_noncanonical_recipient_with_a_valid_signature() {
+        let mempool = mempool_with_capacity(10);
+        let (public_key, secret_key) = generate_tx_keypair();
+        let sender = bleep_crypto::derive_account_address(&public_key);
+        let receiver = "BLEEP1not-an-account";
+        let chain_id = bleep_crypto::DEFAULT_CHAIN_ID.to_string();
+        let amount = 10;
+        let fee = MIN_TRANSACTION_FEE;
+        let timestamp = chrono::Utc::now().timestamp().max(0) as u64;
+        let nonce = 0;
+        let payload = bleep_crypto::tx_signer::tx_payload_v2(
+            &chain_id, &sender, receiver, amount, fee, timestamp, nonce,
+        );
+        let mut signature = public_key;
+        signature.extend_from_slice(&sign_tx_payload(&payload, &secret_key).expect("sign"));
+        let transaction = ZKTransaction {
+            version: 2,
+            chain_id,
+            sender,
+            receiver: receiver.to_owned(),
+            amount,
+            fee,
+            timestamp,
+            nonce,
+            signature,
+        };
+        fund(&mempool, &transaction);
+
         assert!(!mempool.add_transaction(transaction).await);
     }
 

@@ -17,8 +17,9 @@
 
 use anyhow::{anyhow, Result};
 use clap::Parser;
+use std::io::Read;
 use std::sync::Arc;
-use zeroize::Zeroizing;
+use zeroize::{Zeroize, Zeroizing};
 
 use bleep_cli::{
     AiCommand, BlockCommand, Cli, Commands, EconomicsCommand, FaucetCommand, GovernanceCommand,
@@ -55,43 +56,214 @@ use bleep_zkp::Verifier as ZkVerifier;
 const DEFAULT_RPC: &str = "http://127.0.0.1:8545";
 
 fn wallet_password(confirm: bool) -> Result<Zeroizing<String>> {
-    if let Ok(password) = std::env::var("BLEEP_WALLET_PASSWORD") {
-        if password.is_empty() {
-            return Err(anyhow!("BLEEP_WALLET_PASSWORD must not be empty"));
-        }
-        return Ok(Zeroizing::new(password));
-    }
-
-    let password = Zeroizing::new(rpassword::prompt_password("Wallet password: ")?);
+    let password = match std::env::var("BLEEP_WALLET_PASSWORD") {
+        Ok(password) => Zeroizing::new(password),
+        Err(_) => Zeroizing::new(rpassword::prompt_password("Wallet password: ")?),
+    };
     if password.is_empty() {
         return Err(anyhow!("Wallet password must not be empty"));
     }
     if confirm {
-        let confirmation = Zeroizing::new(rpassword::prompt_password("Confirm wallet password: ")?);
-        if *password != *confirmation {
-            return Err(anyhow!("Wallet passwords do not match"));
+        if password.chars().count() < 12 {
+            return Err(anyhow!("New wallet passwords must contain at least 12 characters"));
+        }
+        if std::env::var_os("BLEEP_WALLET_PASSWORD").is_none() {
+            let confirmation =
+                Zeroizing::new(rpassword::prompt_password("Confirm wallet password: ")?);
+            if password.as_str() != confirmation.as_str() {
+                return Err(anyhow!("Wallet passwords do not match"));
+            }
         }
     }
     Ok(password)
 }
 
-fn unlock_wallet_key(
-    wallet: &bleep_wallet_core::wallet::EncryptedWallet,
-) -> Result<Zeroizing<Vec<u8>>> {
-    if wallet.is_plaintext_dev() {
-        if !bleep_wallet_core::wallet::plaintext_dev_mode_enabled() {
-            return Err(anyhow!(
-                "Plaintext wallet unlock requires BLEEP_WALLET_PLAINTEXT_DEV=1 on a dev/test network"
-            ));
+fn new_wallet_password_for_change() -> Result<Zeroizing<String>> {
+    let supplied = std::env::var("BLEEP_WALLET_NEW_PASSWORD").ok();
+    let password = if let Some(password) = supplied {
+        Zeroizing::new(password)
+    } else {
+        Zeroizing::new(rpassword::prompt_password("New wallet password: ")?)
+    };
+    if password.chars().count() < 12 {
+        return Err(anyhow!("New wallet passwords must contain at least 12 characters"));
+    }
+    if std::env::var_os("BLEEP_WALLET_NEW_PASSWORD").is_none() {
+        let confirmation =
+            Zeroizing::new(rpassword::prompt_password("Confirm new wallet password: ")?);
+        if password.as_str() != confirmation.as_str() {
+            return Err(anyhow!("New wallet passwords do not match"));
         }
-        return wallet
-            .unlock("")
-            .map_err(|error| anyhow!(error.to_string()));
+    }
+    Ok(password)
+}
+
+fn read_mnemonic_import(stdin: bool) -> Result<(Zeroizing<String>, Zeroizing<String>)> {
+    if stdin {
+        const MAX_IMPORT_BYTES: u64 = 4096;
+        let mut input = Zeroizing::new(String::new());
+        let bytes_read = std::io::stdin()
+            .take(MAX_IMPORT_BYTES + 1)
+            .read_to_string(&mut input)?;
+        if bytes_read as u64 > MAX_IMPORT_BYTES {
+            return Err(anyhow!("Mnemonic import input exceeds the 4096-byte limit"));
+        }
+        let parsed = parse_mnemonic_import_input(&input);
+        input.zeroize();
+        parsed
+    } else {
+        let phrase = Zeroizing::new(rpassword::prompt_password("BIP-39 recovery phrase: ")?);
+        if phrase.trim().is_empty() {
+            return Err(anyhow!("Recovery phrase must not be empty"));
+        }
+        let phrase = Zeroizing::new(phrase.trim().to_owned());
+        let passphrase = Zeroizing::new(rpassword::prompt_password(
+            "BIP-39 passphrase (leave blank if none): ",
+        )?);
+        if passphrase.len() > 1024 {
+            return Err(anyhow!("BIP-39 passphrase exceeds the 1024-byte limit"));
+        }
+        Ok((phrase, passphrase))
+    }
+}
+
+fn strip_trailing_carriage_return(line: &str) -> &str {
+    line.strip_suffix('\r').unwrap_or(line)
+}
+
+fn parse_mnemonic_import_input(input: &str) -> Result<(Zeroizing<String>, Zeroizing<String>)> {
+    let mut lines = input.split_terminator('\n');
+    let phrase_line = lines.next().unwrap_or_default();
+    let passphrase_line = lines.next();
+    if lines.next().is_some() {
+        return Err(anyhow!(
+            "--stdin accepts at most two lines: recovery phrase, then optional BIP-39 passphrase"
+        ));
+    }
+    let phrase = Zeroizing::new(strip_trailing_carriage_return(phrase_line).trim().to_owned());
+    let passphrase = Zeroizing::new(
+        passphrase_line
+            .map(strip_trailing_carriage_return)
+            .unwrap_or_default()
+            .to_owned(),
+    );
+    if phrase.is_empty() {
+        return Err(anyhow!("Recovery phrase must not be empty"));
+    }
+    if phrase.len() > 1024 || passphrase.len() > 1024 {
+        return Err(anyhow!("Mnemonic phrase and passphrase are limited to 1024 bytes each"));
+    }
+    Ok((phrase, passphrase))
+}
+
+fn configured_chain_id_override() -> Result<Option<String>> {
+    std::env::var_os("BLEEP_CHAIN_ID")
+        .map(|value| {
+            value
+                .into_string()
+                .map_err(|_| anyhow!("BLEEP_CHAIN_ID must be valid UTF-8"))
+        })
+        .transpose()
+}
+
+fn selected_local_chain_id() -> Result<String> {
+    let configured = configured_chain_id_override()?;
+    let mode = std::env::var_os("BLEEP_NETWORK_MODE")
+        .map(|value| {
+            value
+                .into_string()
+                .map_err(|_| anyhow!("BLEEP_NETWORK_MODE must be valid UTF-8"))
+        })
+        .transpose()?
+        .unwrap_or_else(|| "pretestnet".to_owned());
+    local_chain_id_for(configured.as_deref(), &mode)
+}
+
+fn local_chain_id_for(configured_chain_id: Option<&str>, network_mode: &str) -> Result<String> {
+    if let Some(configured) = configured_chain_id {
+        let configured = configured.trim();
+        if configured.is_empty() {
+            return Err(anyhow!("BLEEP_CHAIN_ID must not be empty"));
+        }
+        return Ok(configured.to_owned());
     }
 
-    let password = wallet_password(false)?;
-    wallet
-        .unlock(&password)
+    let mode = network_mode.trim().to_ascii_lowercase();
+    let raw_config = match mode.as_str() {
+        "mainnet" => include_str!("../../../config/mainnet_config.json"),
+        "testnet" | "pretestnet" | "devnet" | "dev" | "development" | "test" => {
+            include_str!("../../../config/testnet_config.json")
+        }
+        _ => return Err(anyhow!("Unsupported BLEEP_NETWORK_MODE '{mode}'")),
+    };
+    let config: serde_json::Value = serde_json::from_str(raw_config)?;
+    config
+        .get("chain_id")
+        .and_then(serde_json::Value::as_str)
+        .map(str::trim)
+        .filter(|chain_id| !chain_id.is_empty())
+        .map(str::to_owned)
+        .ok_or_else(|| anyhow!("Selected network config does not define a chain_id"))
+}
+
+fn configured_rpc_endpoint() -> Result<String> {
+    let configured = std::env::var("BLEEP_RPC").unwrap_or_else(|_| DEFAULT_RPC.to_string());
+    bleep_cli::validate_rpc_transport(&configured).map_err(|error| anyhow!(error))?;
+    let mut url = reqwest::Url::parse(&configured)
+        .map_err(|error| anyhow!("Invalid BLEEP_RPC URL: {error}"))?;
+    if !matches!(url.path(), "" | "/") || url.query().is_some() || url.fragment().is_some() {
+        return Err(anyhow!("BLEEP_RPC must be an origin URL without a path, query, or fragment"));
+    }
+    url.set_path("");
+    Ok(url.as_str().trim_end_matches('/').to_owned())
+}
+
+fn rpc_http_client() -> Result<reqwest::Client> {
+    Ok(reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(10))
+        // Never forward bearer credentials through redirects.
+        .redirect(reqwest::redirect::Policy::none())
+        .build()?)
+}
+
+async fn rpc_chain_id(rpc: &str) -> Result<String> {
+    bleep_cli::validate_rpc_transport(rpc).map_err(|error| anyhow!(error))?;
+    let health: serde_json::Value = rpc_http_client()?
+        .get(format!("{}/rpc/health", rpc.trim_end_matches('/')))
+        .send()
+        .await?
+        .error_for_status()?
+        .json()
+        .await?;
+    let reported = health
+        .get("chain_id")
+        .and_then(serde_json::Value::as_str)
+        .ok_or_else(|| anyhow!("RPC health response is missing chain_id"))?;
+    let configured = configured_chain_id_override()?;
+    bleep_cli::validate_rpc_chain_id(reported, configured.as_deref())
+        .map_err(|error| anyhow!(error))
+}
+
+fn unlock_wallet_key(
+    manager: &mut WalletManager,
+    address: &str,
+) -> Result<Zeroizing<Vec<u8>>> {
+    let plaintext_dev = manager
+        .find_by_address(address)
+        .ok_or_else(|| anyhow!("Wallet {address} was not found"))?
+        .is_plaintext_dev();
+    let password = if plaintext_dev {
+        if !bleep_wallet_core::wallet::plaintext_dev_mode_enabled() {
+            return Err(anyhow!(
+                "Plaintext wallet unlock requires explicit isolated-development settings"
+            ));
+        }
+        Zeroizing::new(String::new())
+    } else {
+        wallet_password(false)?
+    };
+    manager
+        .unlock_signing_key(address, &password)
         .map_err(|error| anyhow!(error.to_string()))
 }
 
@@ -109,11 +281,11 @@ async fn main() -> Result<()> {
 }
 
 async fn run(cmd: Commands) -> Result<()> {
-    let rpc = std::env::var("BLEEP_RPC").unwrap_or_else(|_| DEFAULT_RPC.to_string());
-    let http_client = reqwest::Client::builder()
-        .timeout(std::time::Duration::from_secs(10))
-        .build()
-        .unwrap_or_default();
+    let rpc = configured_rpc_endpoint()?;
+    // Validate and pin the common RPC client before any requests are issued.
+    // This rejects cleartext remote URLs and disables credential-forwarding redirects.
+    bleep_cli::validate_rpc_transport(&rpc).map_err(|error| anyhow!(error))?;
+    let http_client = rpc_http_client()?;
 
     match cmd {
         // ── Node start ────────────────────────────────────────────────────
@@ -142,38 +314,35 @@ async fn run(cmd: Commands) -> Result<()> {
 
             match action {
                 WalletCommand::Create => {
-                    let phrase = Zeroizing::new(
-                        generate_mnemonic()
-                            .map_err(|error| anyhow!("Mnemonic generation failed: {error}"))?,
-                    );
-                    let seed = Zeroizing::new(
-                        mnemonic_to_bleep_seed(&phrase, "")
-                            .map_err(|error| anyhow!("BIP-39 derivation failed: {error}"))?,
-                    );
+                    let phrase = generate_mnemonic()
+                        .map_err(|error| anyhow!("Mnemonic generation failed: {error}"))?;
+                    let seed = mnemonic_to_bleep_seed(phrase.as_str(), "")
+                        .map_err(|error| anyhow!("BIP-39 derivation failed: {error}"))?;
                     let (pk, sk) = derive_tx_keypair(seed.as_ref())
                         .map_err(|error| anyhow!("SLH-DSA key derivation failed: {error}"))?;
                     let sk = Zeroizing::new(sk);
-                    let kyber_pk = pk.clone();
                     let wallet = if bleep_wallet_core::wallet::plaintext_dev_mode_enabled() {
                         bleep_wallet_core::wallet::EncryptedWallet::with_mnemonic_key_plaintext_dev(
-                            pk, &sk, kyber_pk,
+                            pk, &sk, vec![],
                         )
                     } else {
                         let password = wallet_password(true)?;
                         bleep_wallet_core::wallet::EncryptedWallet::with_mnemonic_key_encrypted(
-                            pk, &sk, kyber_pk, &password,
+                            pk, &sk, vec![], &password,
                         )
                     }
                     .map_err(|e| anyhow!("Wallet key protection failed: {}", e))?;
+                    let address = wallet.address().to_owned();
+                    let plaintext_dev = wallet.is_plaintext_dev();
                     manager
-                        .save_wallet(wallet.clone())
+                        .save_wallet(wallet)
                         .map_err(|e| anyhow!("Save failed: {}", e))?;
                     println!("✅ Wallet created");
-                    println!("   Address: {}", wallet.address());
+                    println!("   Address: {}", address);
                     println!("   Type:    SLH-DSA SHAKE-256f (FIPS 205, version 2)");
                     println!(
                         "   Signing: ✅ ready ({})",
-                        if wallet.is_plaintext_dev() {
+                        if plaintext_dev {
                             "plaintext dev mode"
                         } else {
                             "Argon2id + AES-256-GCM"
@@ -184,9 +353,8 @@ async fn run(cmd: Commands) -> Result<()> {
                     println!("   {}", phrase.as_str());
 
                     // Automatically request faucet funds for the new wallet
-                    let addr = wallet.address();
                     match http_client
-                        .post(format!("{}/faucet/{}", rpc, addr))
+                        .post(format!("{}/faucet/{}", rpc, address))
                         .send()
                         .await
                     {
@@ -205,14 +373,18 @@ async fn run(cmd: Commands) -> Result<()> {
                     }
                 }
                 WalletCommand::Balance => {
-                    let wallets = manager.list_wallets().to_vec();
-                    if wallets.is_empty() {
+                    let addresses: Vec<String> = manager
+                        .list_wallets()
+                        .iter()
+                        .map(|wallet| wallet.address().to_owned())
+                        .collect();
+                    if addresses.is_empty() {
                         println!("No wallets found. Run `bleep-cli wallet create` first.");
                     } else {
-                        // Sprint 5: prefer live RPC for balance; fall back to local
-                        // RocksDB if the node is not reachable.
-                        for w in wallets {
-                            let addr = w.address();
+                        // Prefer live RPC for balance; fall back to local RocksDB
+                        // if the node is not reachable.
+                        for address in addresses {
+                            let addr = address.as_str();
                             match get_account_state(&rpc, addr).await {
                                 Ok((balance, nonce, root)) => {
                                     let _ = manager.update_balance(addr, balance.clone());
@@ -239,41 +411,41 @@ async fn run(cmd: Commands) -> Result<()> {
                         }
                     }
                 }
-                WalletCommand::Import { phrase } => {
-                    let phrase = Zeroizing::new(phrase);
-                    // Derive the signing material and protect it before persistence.
-                    validate_mnemonic(&phrase).map_err(|e| anyhow!("Invalid mnemonic: {}", e))?;
-                    let seed_32 = Zeroizing::new(
-                        mnemonic_to_bleep_seed(&phrase, "")
-                            .map_err(|e| anyhow!("BIP-39 derivation failed: {}", e))?,
-                    );
+                WalletCommand::Import { stdin } => {
+                    let (phrase, passphrase) = read_mnemonic_import(stdin)?;
+                    validate_mnemonic(phrase.as_str())
+                        .map_err(|e| anyhow!("Invalid mnemonic: {}", e))?;
+                    let seed_32 = mnemonic_to_bleep_seed(phrase.as_str(), passphrase.as_str())
+                        .map_err(|e| anyhow!("BIP-39 derivation failed: {}", e))?;
                     let (pk, sk) = derive_tx_keypair(seed_32.as_ref())
                         .map_err(|error| anyhow!("SLH-DSA key derivation failed: {error}"))?;
                     let sk = Zeroizing::new(sk);
-                    let kyber_pk = pk.clone();
                     let wallet = if bleep_wallet_core::wallet::plaintext_dev_mode_enabled() {
                         bleep_wallet_core::wallet::EncryptedWallet::with_mnemonic_key_plaintext_dev(
-                            pk, &sk, kyber_pk,
+                            pk, &sk, vec![],
                         )
                     } else {
                         let password = wallet_password(true)?;
                         bleep_wallet_core::wallet::EncryptedWallet::with_mnemonic_key_encrypted(
-                            pk, &sk, kyber_pk, &password,
+                            pk, &sk, vec![], &password,
                         )
                     }
                     .map_err(|e| anyhow!("Wallet key protection failed: {}", e))?;
+                    let address = wallet.address().to_owned();
+                    let plaintext_dev = wallet.is_plaintext_dev();
                     manager
-                        .save_wallet(wallet.clone())
+                        .save_wallet(wallet)
                         .map_err(|e| anyhow!("Save failed: {}", e))?;
                     println!(
                         "✅ Wallet restored (BIP-39 → SLH-DSA SHAKE-256f, version 2): {}",
-                        wallet.address()
+                        address
                     );
                     println!("   Mnemonic words: {}", phrase.split_whitespace().count());
+                    println!("   Optional ML-KEM wallet key: not generated or stored");
                     println!(
                         "   Key protection: {}",
-                        if wallet.is_plaintext_dev() {
-                            "plaintext dev mode"
+                        if plaintext_dev {
+                            "plaintext isolated-development mode"
                         } else {
                             "Argon2id + AES-256-GCM"
                         }
@@ -294,29 +466,57 @@ async fn run(cmd: Commands) -> Result<()> {
                         println!("⚠️  Wallet {} not found", address);
                     }
                 }
+                WalletCommand::ChangePassword { address } => {
+                    let current_password = wallet_password(false)?;
+                    let new_password = new_wallet_password_for_change()?;
+                    manager
+                        .change_signing_key_password(
+                            &address,
+                            &current_password,
+                            &new_password,
+                        )
+                        .map_err(|error| anyhow!("Wallet password change failed: {error}"))?;
+                    println!("✅ Wallet password changed and encrypted key upgraded to BWK3");
+                }
             }
         }
 
         // ── Transactions ──────────────────────────────────────────────────
         Commands::Tx { action } => match action {
             TxCommand::Send { to, amount } => {
-                // Build a ZKTransaction and POST it to the RPC endpoint
-                let sender = {
-                    let manager = WalletManager::load_or_create()
-                        .map_err(|e| anyhow!("Wallet needed to sign tx: {}", e))?;
-                    manager
+                bleep_crypto::validate_account_address(&to)
+                    .map_err(|error| anyhow!("Invalid recipient address: {error}"))?;
+                if amount == 0 {
+                    return Err(anyhow!("Transaction amount must be greater than zero"));
+                }
+                let fee = bleep_core::transaction::MIN_TRANSACTION_FEE;
+                amount.checked_add(fee).ok_or_else(|| {
+                    anyhow!("Amount plus fee exceeds the transaction integer range")
+                })?;
+
+                let mut manager = WalletManager::load_or_create()
+                    .map_err(|error| anyhow!("Wallet needed to sign tx: {error}"))?;
+                let (sender, public_key) = {
+                    let wallet = manager
                         .list_wallets()
                         .first()
-                        .map(|w| w.address().to_string())
-                        .unwrap_or_else(|| "unknown".to_string())
+                        .ok_or_else(|| anyhow!("No wallet found — run `bleep wallet create` first"))?;
+                    if !wallet.can_sign() {
+                        return Err(anyhow!("Wallet found but cannot sign transactions"));
+                    }
+                    let sender = wallet.address().to_owned();
+                    let public_key = wallet.falcon_keys.clone();
+                    if !bleep_crypto::account_address_matches_public_key(&sender, &public_key) {
+                        return Err(anyhow!(
+                            "Wallet sender address does not match its public key"
+                        ));
+                    }
+                    (sender, public_key)
                 };
-
-                let ts = std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .unwrap_or_default()
-                    .as_secs();
-                let chain_id = std::env::var("BLEEP_CHAIN_ID")
-                    .unwrap_or_else(|_| bleep_crypto::DEFAULT_CHAIN_ID.to_string());
+                if to == sender {
+                    return Err(anyhow!("Self-transfers are not allowed"));
+                }
+                let chain_id = rpc_chain_id(&rpc).await?;
                 let nonce = http_client
                     .get(format!("{}/rpc/tx/nonce/{}", rpc, sender))
                     .send()
@@ -326,66 +526,53 @@ async fn run(cmd: Commands) -> Result<()> {
                     .await?["nonce"]
                     .as_u64()
                     .ok_or_else(|| anyhow!("RPC transaction nonce response is missing nonce"))?;
-
-                // Unlock the encrypted key and dispatch signing by address version.
-                let sig = {
-                    let manager_for_sign = WalletManager::load_or_create()
-                        .map_err(|e| anyhow!("Wallet load failed: {}", e))?;
-                    let wallet_opt = manager_for_sign.list_wallets().first().cloned();
-
-                    match wallet_opt {
-                        Some(w) if w.can_sign() => {
-                            let fee = bleep_core::transaction::MIN_TRANSACTION_FEE;
-                            let payload = bleep_crypto::tx_signer::tx_payload_v2(
-                                &chain_id, &sender, &to, amount, fee, ts, nonce,
-                            );
-                            let sk_plain = unlock_wallet_key(&w)
-                                .map_err(|e| anyhow!("Wallet unlock failed — set BLEEP_WALLET_PASSWORD if encrypted: {}", e))?;
-                            let detached_sig =
-                                sign_tx_payload_for_address(&payload, &sk_plain, w.address())
-                                    .map_err(|e| anyhow!("Transaction signing failed: {}", e))?;
-
-                            // Wire format: pk_bytes(64) || detached_signature(49_856).
-                            if w.falcon_keys.len() != 64 {
-                                return Err(anyhow!(
-                                    "Expected a 64-byte transaction public key, got {} bytes",
-                                    w.falcon_keys.len()
-                                ));
-                            }
-
-                            let mut full_sig =
-                                Vec::with_capacity(w.falcon_keys.len() + detached_sig.len());
-                            full_sig.extend_from_slice(&w.falcon_keys);
-                            full_sig.extend_from_slice(&detached_sig);
-                            full_sig
-                        }
-                        Some(_) => {
-                            return Err(anyhow!("Wallet found but cannot sign — run `bleep wallet create` to generate a signing key"));
-                        }
-                        None => {
-                            return Err(anyhow!("No wallet found — run `bleep wallet create` before sending transactions"));
-                        }
-                    }
-                };
-
+                let timestamp = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map_err(|error| anyhow!("System clock is before the Unix epoch: {error}"))?
+                    .as_secs();
+                let payload = bleep_crypto::tx_signer::tx_payload_v2(
+                    &chain_id,
+                    &sender,
+                    &to,
+                    amount,
+                    fee,
+                    timestamp,
+                    nonce,
+                );
+                let signing_key = unlock_wallet_key(&mut manager, &sender)
+                    .map_err(|error| anyhow!("Wallet unlock failed: {error}"))?;
+                let detached_signature = sign_tx_payload_for_address(
+                    &payload,
+                    &signing_key,
+                    &sender,
+                )
+                .map_err(|error| anyhow!("Transaction signing failed: {error}"))?;
+                let mut signature = Vec::with_capacity(public_key.len() + detached_signature.len());
+                signature.extend_from_slice(&public_key);
+                signature.extend_from_slice(&detached_signature);
                 let tx = ZKTransaction {
                     version: 2,
                     chain_id,
                     sender: sender.clone(),
                     receiver: to.clone(),
                     amount,
-                    fee: bleep_core::transaction::MIN_TRANSACTION_FEE,
-                    timestamp: ts,
+                    fee,
+                    timestamp,
                     nonce,
-                    signature: sig.clone(), // Wire format: pk(64) || detached signature
+                    signature,
                 };
+                if !tx.verify_account_authorization() {
+                    return Err(anyhow!(
+                        "Locally constructed transaction failed authorization/address validation"
+                    ));
+                }
 
-                // POST to RPC
                 let tx_id = post_transaction(&rpc, &tx).await?;
                 println!("✅ Transaction submitted");
                 println!("   From:    {}", sender);
                 println!("   To:      {}", to);
-                println!("   Amount:  {} BLEEP", amount);
+                println!("   Amount:  {} BLEEP base units", amount);
+                println!("   Chain:   {}", tx.chain_id);
                 println!("   Tx ID:   {}", tx_id);
             }
             TxCommand::History => match get_tx_history(&rpc).await {
@@ -541,8 +728,7 @@ async fn run(cmd: Commands) -> Result<()> {
                 println!("   Block height: {}", state.block_height());
             }
             StateCommand::Restore { snapshot_path } => {
-                let chain_id = std::env::var("BLEEP_CHAIN_ID")
-                    .unwrap_or_else(|_| bleep_crypto::DEFAULT_CHAIN_ID.to_string());
+                let chain_id = selected_local_chain_id()?;
                 let _state = StateManager::restore_snapshot_for_chain(&snapshot_path, &chain_id)
                     .map_err(|e| anyhow!("Restore failed: {}", e))?;
                 println!("✅ State restored from {}", snapshot_path);
@@ -909,28 +1095,30 @@ async fn run(cmd: Commands) -> Result<()> {
                     .duration_since(std::time::UNIX_EPOCH)
                     .unwrap_or_default()
                     .as_secs();
-                let manager = WalletManager::load_or_create()
+                let mut manager = WalletManager::load_or_create()
                     .map_err(|error| anyhow!("Wallet load failed: {error}"))?;
-                let wallet = manager
-                    .list_wallets()
-                    .iter()
-                    .find(|wallet| wallet.falcon_keys == operator_bytes)
-                    .cloned()
-                    .ok_or_else(|| {
-                        anyhow!(
-                            "No wallet matches operator_id {}; register a wallet's SPHINCS+ public key first",
-                            operator_id
-                        )
-                    })?;
-                if wallet.derivation_version != 1 {
-                    return Err(anyhow!(
-                        "Oracle updates currently require a legacy BLEEP1 SPHINCS+ wallet"
-                    ));
-                }
-                if !wallet.can_sign() {
-                    return Err(anyhow!("The operator wallet has no signing key"));
-                }
-                let secret_key = unlock_wallet_key(&wallet)
+                let address = {
+                    let wallet = manager
+                        .list_wallets()
+                        .iter()
+                        .find(|wallet| wallet.falcon_keys == operator_bytes)
+                        .ok_or_else(|| {
+                            anyhow!(
+                                "No wallet matches operator_id {}; register a wallet's SPHINCS+ public key first",
+                                operator_id
+                            )
+                        })?;
+                    if wallet.derivation_version != 1 {
+                        return Err(anyhow!(
+                            "Oracle updates currently require a legacy BLEEP1 SPHINCS+ wallet"
+                        ));
+                    }
+                    if !wallet.can_sign() {
+                        return Err(anyhow!("The operator wallet has no signing key"));
+                    }
+                    wallet.address().to_owned()
+                };
+                let secret_key = unlock_wallet_key(&mut manager, &address)
                     .map_err(|error| anyhow!("Oracle wallet unlock failed: {error}"))?;
                 let mut update = PriceUpdate {
                     source: OracleSource::Custom(operator_bytes.clone()),
@@ -944,7 +1132,7 @@ async fn run(cmd: Commands) -> Result<()> {
                 update.signature = sign_tx_payload_for_address(
                     &oracle_signing_message(&update),
                     &secret_key,
-                    wallet.address(),
+                    &address,
                 )
                 .map_err(|error| anyhow!("Oracle update signing failed: {error}"))?;
                 let body = serde_json::json!({
@@ -1069,6 +1257,8 @@ async fn run(cmd: Commands) -> Result<()> {
         // ── Faucet ────────────────────────────────────────────────────────
         Commands::Faucet { action } => match action {
             FaucetCommand::Request { address } => {
+                bleep_crypto::validate_account_address(&address)
+                    .map_err(|error| anyhow!("Invalid faucet account address: {error}"))?;
                 match http_client
                     .post(format!("{}/faucet/{}", rpc, address))
                     .send()
@@ -1245,34 +1435,33 @@ async fn get_block_by_id(rpc: &str, id: &str) -> Result<String> {
 }
 
 /// Read the server-issued session token used for RPC authentication.
-async fn get_jwt_token_sync() -> Result<String> {
-    let token = std::env::var("BLEEP_JWT_TOKEN").map_err(|_| {
+async fn get_jwt_token_sync() -> Result<Zeroizing<String>> {
+    let token = Zeroizing::new(std::env::var("BLEEP_JWT_TOKEN").map_err(|_| {
         anyhow!(
             "BLEEP_JWT_TOKEN must contain a server-issued session token; register or log in through /rpc/auth"
         )
-    })?;
-    if token.trim().is_empty() {
-        return Err(anyhow!("BLEEP_JWT_TOKEN must not be empty"));
+    })?);
+    if token.trim().is_empty() || token.contains('\r') || token.contains('\n') {
+        return Err(anyhow!("BLEEP_JWT_TOKEN must be non-empty and contain no line breaks"));
     }
     Ok(token)
 }
 
-/// Get JWT token from async context
-async fn get_jwt_token() -> Result<String> {
+/// Get a zeroizing JWT token from async context.
+async fn get_jwt_token() -> Result<Zeroizing<String>> {
     get_jwt_token_sync().await
 }
 
 /// POST /rpc/tx  with the ZKTransaction as JSON
 async fn post_transaction(rpc: &str, tx: &ZKTransaction) -> Result<String> {
-    let url = format!("{}/rpc/tx", rpc);
-    let client = reqwest::Client::new();
-
-    // Get JWT token for authentication
+    bleep_cli::validate_rpc_transport(rpc).map_err(|error| anyhow!(error))?;
+    let url = format!("{}/rpc/tx", rpc.trim_end_matches('/'));
+    let client = rpc_http_client()?;
     let jwt_token = get_jwt_token().await?;
 
     let resp = client
         .post(&url)
-        .header("authorization", format!("Bearer {}", jwt_token))
+        .bearer_auth(jwt_token.as_str())
         .json(tx)
         .send()
         .await?;
@@ -1371,23 +1560,35 @@ async fn post_stake_tx(rpc: &str, amount: u64, label: &str) -> Result<String> {
         kyber_public_key: String,
         vrf_public_key: String,
     }
-    let url = format!("{}/rpc/validator/stake", rpc);
-    let client = reqwest::Client::new();
-    let manager =
+    bleep_cli::validate_rpc_transport(rpc).map_err(|error| anyhow!(error))?;
+    let fee = bleep_core::transaction::MIN_TRANSACTION_FEE;
+    amount
+        .checked_add(fee)
+        .ok_or_else(|| anyhow!("Stake amount plus fee exceeds the transaction integer range"))?;
+    let url = format!("{}/rpc/validator/stake", rpc.trim_end_matches('/'));
+    let client = rpc_http_client()?;
+    let mut manager =
         WalletManager::load_or_create().map_err(|error| anyhow!("Wallet load failed: {error}"))?;
-    let wallet = manager
-        .list_wallets()
-        .first()
-        .cloned()
-        .ok_or_else(|| anyhow!("No wallet found; create or import a wallet first"))?;
-    if wallet.derivation_version != 1 {
-        return Err(anyhow!(
-            "Validator staking currently requires a legacy BLEEP1 SPHINCS+ wallet"
-        ));
-    }
-    if !wallet.can_sign() {
-        return Err(anyhow!("Wallet cannot sign validator stake requests"));
-    }
+    let (address, public_key) = {
+        let wallet = manager
+            .list_wallets()
+            .first()
+            .ok_or_else(|| anyhow!("No wallet found; create or import a wallet first"))?;
+        if wallet.derivation_version != 1 {
+            return Err(anyhow!(
+                "Validator staking currently requires a legacy BLEEP1 SPHINCS+ wallet"
+            ));
+        }
+        if !wallet.can_sign() {
+            return Err(anyhow!("Wallet cannot sign validator stake requests"));
+        }
+        let address = wallet.address().to_owned();
+        let public_key = wallet.falcon_keys.clone();
+        if !bleep_crypto::account_address_matches_public_key(&address, &public_key) {
+            return Err(anyhow!("Validator wallet address does not match its public key"));
+        }
+        (address, public_key)
+    };
 
     let kyber_public_key = std::env::var("BLEEP_VALIDATOR_KYBER_PUBLIC_KEY").map_err(|_| {
         anyhow!(
@@ -1414,8 +1615,9 @@ async fn post_stake_tx(rpc: &str, amount: u64, label: &str) -> Result<String> {
         ));
     }
 
+    let chain_id = rpc_chain_id(rpc).await?;
     let nonce = client
-        .get(format!("{}/rpc/tx/nonce/{}", rpc, wallet.address))
+        .get(format!("{}/rpc/tx/nonce/{}", rpc.trim_end_matches('/'), address))
         .send()
         .await?
         .error_for_status()?
@@ -1425,33 +1627,31 @@ async fn post_stake_tx(rpc: &str, amount: u64, label: &str) -> Result<String> {
         .ok_or_else(|| anyhow!("RPC transaction nonce response is missing nonce"))?;
     let timestamp = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
-        .unwrap_or_default()
+        .map_err(|error| anyhow!("System clock is before the Unix epoch: {error}"))?
         .as_secs();
-    let chain_id = std::env::var("BLEEP_CHAIN_ID")
-        .unwrap_or_else(|_| bleep_crypto::DEFAULT_CHAIN_ID.to_string());
     let payload = validator_stake_payload_v2(
         &chain_id,
-        &wallet.address,
+        &address,
         ValidatorKeyBindings {
             label,
             kyber_public_key: &kyber_public_key,
             vrf_public_key: &vrf_public_key,
         },
         amount,
-        bleep_core::transaction::MIN_TRANSACTION_FEE,
+        fee,
         timestamp,
         nonce,
     );
-    let signing_key =
-        unlock_wallet_key(&wallet).map_err(|error| anyhow!("Wallet unlock failed: {error}"))?;
-    let proof = sign_tx_payload_for_address(&payload, &signing_key, &wallet.address)
+    let signing_key = unlock_wallet_key(&mut manager, &address)
+        .map_err(|error| anyhow!("Wallet unlock failed: {error}"))?;
+    let proof = sign_tx_payload_for_address(&payload, &signing_key, &address)
         .map_err(|error| anyhow!("Validator stake signing failed: {error}"))?;
     let body = StakeRequest {
         tx_type: "Stake".to_string(),
         amount,
         label: label.to_string(),
         timestamp,
-        signing_public_key: hex::encode(&wallet.falcon_keys),
+        signing_public_key: hex::encode(&public_key),
         proof: hex::encode(proof),
         kyber_public_key: hex::encode(kyber_public_key),
         vrf_public_key: hex::encode(vrf_public_key),
@@ -1459,7 +1659,7 @@ async fn post_stake_tx(rpc: &str, amount: u64, label: &str) -> Result<String> {
     let jwt_token = get_jwt_token().await?;
     let resp = client
         .post(&url)
-        .header("authorization", format!("Bearer {}", jwt_token))
+        .bearer_auth(jwt_token.as_str())
         .json(&body)
         .send()
         .await?
@@ -1470,13 +1670,14 @@ async fn post_stake_tx(rpc: &str, amount: u64, label: &str) -> Result<String> {
 
 /// POST /rpc/validator/unstake — broadcast an unstake / exit transaction.
 async fn post_unstake_tx(rpc: &str, validator_id: &str) -> Result<String> {
+    bleep_cli::validate_rpc_transport(rpc).map_err(|error| anyhow!(error))?;
     #[derive(serde::Serialize)]
     struct UnstakeRequest {
         validator_id: String,
         timestamp: u64,
     }
     let url = format!("{}/rpc/validator/unstake", rpc);
-    let client = reqwest::Client::new();
+    let client = rpc_http_client()?;
     let body = UnstakeRequest {
         validator_id: validator_id.to_string(),
         timestamp: std::time::SystemTime::now()
@@ -1487,7 +1688,7 @@ async fn post_unstake_tx(rpc: &str, validator_id: &str) -> Result<String> {
     let jwt_token = get_jwt_token().await?;
     let resp = client
         .post(&url)
-        .header("authorization", format!("Bearer {}", jwt_token))
+        .bearer_auth(jwt_token.as_str())
         .json(&body)
         .send()
         .await?
@@ -1511,7 +1712,7 @@ async fn get_validator_status(rpc: &str, validator_id: &str) -> Result<String> {
 /// POST /rpc/validator/evidence — submit slashing evidence JSON.
 async fn post_slashing_evidence(rpc: &str, evidence_json: &str) -> Result<String> {
     let url = format!("{}/rpc/validator/evidence", rpc);
-    let client = reqwest::Client::new();
+    let client = rpc_http_client()?;
     let resp = client
         .post(&url)
         .header("Content-Type", "application/json")
@@ -1525,7 +1726,8 @@ async fn post_slashing_evidence(rpc: &str, evidence_json: &str) -> Result<String
 
 #[cfg(test)]
 mod tx_response_tests {
-    use super::parse_tx_response;
+    use super::{parse_tx_response, post_transaction};
+    use bleep_core::transaction::ZKTransaction;
 
     #[test]
     fn accepts_legacy_accepted_transaction_responses() {
@@ -1566,5 +1768,75 @@ mod tx_response_tests {
         .to_string();
         assert!(error.contains("HTTP 401"));
         assert!(error.contains("invalid session"));
+    }
+
+    #[tokio::test]
+    async fn refuses_remote_http_before_loading_or_sending_a_bearer_token() {
+        let transaction = ZKTransaction {
+            version: 2,
+            chain_id: "test-chain".into(),
+            sender: "sender".into(),
+            receiver: "receiver".into(),
+            amount: 1,
+            fee: 1,
+            timestamp: 1,
+            nonce: 0,
+            signature: vec![],
+        };
+        let error = post_transaction("http://rpc.example.org", &transaction)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("HTTPS"));
+    }
+}
+
+#[cfg(test)]
+mod mnemonic_import_input_tests {
+    use super::parse_mnemonic_import_input;
+
+    const VALID_PHRASE: &str =
+        "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about";
+
+    #[test]
+    fn stdin_parser_separates_phrase_and_optional_passphrase_without_trimming_passphrase() {
+        let input = format!("  {VALID_PHRASE}  \r\nTREZOR \r\n");
+        let (phrase, passphrase) = parse_mnemonic_import_input(&input).unwrap();
+        assert_eq!(phrase.as_str(), VALID_PHRASE);
+        assert_eq!(passphrase.as_str(), "TREZOR ");
+    }
+
+    #[test]
+    fn stdin_parser_rejects_empty_phrases_extra_lines_and_oversized_values() {
+        assert!(parse_mnemonic_import_input("\n").is_err());
+        assert!(parse_mnemonic_import_input(&format!("{VALID_PHRASE}\npass\nextra\n")).is_err());
+        assert!(parse_mnemonic_import_input(&format!("{}\n", "x".repeat(1025))).is_err());
+    }
+}
+
+#[cfg(test)]
+mod local_chain_id_tests {
+    use super::local_chain_id_for;
+
+    #[test]
+    fn chain_id_override_takes_precedence_and_must_not_be_empty() {
+        assert_eq!(
+            local_chain_id_for(Some(" custom-chain "), "mainnet").unwrap(),
+            "custom-chain"
+        );
+        assert!(local_chain_id_for(Some("  "), "testnet").is_err());
+    }
+
+    #[test]
+    fn network_mode_selects_the_embedded_chain_id_for_local_restore() {
+        assert_eq!(
+            local_chain_id_for(None, "mainnet").unwrap(),
+            "BLEEP-Mainnet"
+        );
+        assert_eq!(
+            local_chain_id_for(None, "dev").unwrap(),
+            "BLEEP-Testnet"
+        );
+        assert!(local_chain_id_for(None, "unknown").is_err());
     }
 }

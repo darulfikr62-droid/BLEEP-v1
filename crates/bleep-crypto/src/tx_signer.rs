@@ -88,6 +88,7 @@ pub fn sign_tx_payload_for_address(
     sk_bytes: &[u8],
     address: &str,
 ) -> Result<Vec<u8>, String> {
+    validate_account_address(address)?;
     match address {
         address if address.starts_with("BLEEP1") => sign_tx_payload(payload, sk_bytes),
         address if address.starts_with("BLEEP2") => sign_tx_payload_v2(payload, sk_bytes),
@@ -102,6 +103,9 @@ pub fn verify_tx_signature_for_address(
     pk_bytes: &[u8],
     address: &str,
 ) -> bool {
+    if validate_account_address(address).is_err() {
+        return false;
+    }
     match address {
         address if address.starts_with("BLEEP1") => {
             verify_tx_signature(payload, sig_bytes, pk_bytes)
@@ -126,8 +130,29 @@ pub fn derive_account_address_v2(pk_bytes: &[u8]) -> String {
     derive_account_address_with_domain(pk_bytes, ACCOUNT_DOMAIN_V2, "BLEEP2")
 }
 
+/// Validate the canonical textual encoding of a BLEEP account address.
+pub fn validate_account_address(address: &str) -> Result<(), String> {
+    let prefix_len = if address.starts_with("BLEEP1") || address.starts_with("BLEEP2") {
+        6
+    } else {
+        return Err("Account address must use the BLEEP1 or BLEEP2 prefix".into());
+    };
+    let encoded_hash = &address[prefix_len..];
+    if encoded_hash.len() != 40
+        || !encoded_hash
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+    {
+        return Err("Account address must contain a canonical 20-byte lowercase hex hash".into());
+    }
+    Ok(())
+}
+
 /// Return whether a public key derives to the supplied versioned account address.
 pub fn account_address_matches_public_key(address: &str, pk_bytes: &[u8]) -> bool {
+    if validate_account_address(address).is_err() {
+        return false;
+    }
     match address {
         address if address.starts_with("BLEEP1") => derive_account_address(pk_bytes) == address,
         address if address.starts_with("BLEEP2") => derive_account_address_v2(pk_bytes) == address,
@@ -350,5 +375,25 @@ mod tests {
         assert_eq!(address, derive_account_address(&pk));
         assert!(address.starts_with("BLEEP1"));
         assert_ne!(address, derive_account_address(&other_pk));
+    }
+
+    #[test]
+    fn account_address_validation_rejects_noncanonical_recipients() {
+        let address = derive_account_address_v2(&[0x42; 64]);
+        assert!(validate_account_address(&address).is_ok());
+        assert!(validate_account_address(&format!("{}A", &address[..45])).is_err());
+        assert!(validate_account_address("BLEEP2recipient").is_err());
+        assert!(
+            validate_account_address("bleep2aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa").is_err()
+        );
+        assert!(
+            sign_tx_payload_for_address(b"payload", &[0; 128], "BLEEP1recipient").is_err()
+        );
+        assert!(!verify_tx_signature_for_address(
+            b"payload",
+            &[0; 64],
+            &[0; 64],
+            "BLEEP1recipient",
+        ));
     }
 }

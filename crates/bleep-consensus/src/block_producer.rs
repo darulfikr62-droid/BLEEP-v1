@@ -1625,7 +1625,7 @@ mod real_transaction_benchmark {
     async fn independent_transactions_match_sequential_state_reference() {
         let (sender_pk, sender_sk) = generate_tx_keypair();
         let sender = bleep_crypto::derive_account_address(&sender_pk);
-        let receiver = "BLEEP1lifecycle-recipient";
+        let receiver = "BLEEP10000000000000000000000000000000000000000";
         let amount = 100;
         let fee = bleep_core::transaction::MIN_TRANSACTION_FEE;
         let timestamp = chrono::Utc::now().timestamp().max(0) as u64;
@@ -1648,9 +1648,9 @@ mod real_transaction_benchmark {
         };
         let (sender2_pk, sender2_sk) = generate_tx_keypair();
         let sender2 = bleep_crypto::derive_account_address(&sender2_pk);
-        let receiver2 = "BLEEP1lifecycle-recipient-2";
+        let receiver2 = format!("BLEEP1{}", "01".repeat(20));
         let payload2 = bleep_crypto::tx_signer::tx_payload_v2(
-            chain_id, &sender2, receiver2, amount, fee, timestamp, 0,
+            chain_id, &sender2, &receiver2, amount, fee, timestamp, 0,
         );
         let mut signature2 = sender2_pk;
         signature2.extend(sign_tx_payload(&payload2, &sender2_sk).expect("sign transfer"));
@@ -1692,7 +1692,7 @@ mod real_transaction_benchmark {
         ));
         assert!(sequential_reference.apply_transfer_with_fee(
             &sender2,
-            receiver2,
+            &receiver2,
             u128::from(amount),
             u128::from(fee),
             0,
@@ -1809,7 +1809,7 @@ mod real_transaction_benchmark {
             assert_eq!(state.get_balance(receiver), u128::from(amount));
             assert_eq!(state.get_nonce(&sender2), 1);
             assert_eq!(state.get_balance(&sender2), 899);
-            assert_eq!(state.get_balance(receiver2), u128::from(amount));
+            assert_eq!(state.get_balance(&receiver2), u128::from(amount));
             assert_eq!(
                 state.get_balance("bleep:treasury:transaction-fees"),
                 2 * u128::from(fee)
@@ -1895,7 +1895,7 @@ mod real_transaction_benchmark {
         registry
             .activate_validator(&validator_id)
             .expect("activate validator");
-        let receiver = "bleep1realbenchmarkreceiver";
+        let receiver = "BLEEP10000000000000000000000000000000000000000";
         let timestamp = chrono::Utc::now().timestamp().max(0) as u64;
 
         let signing_start = Instant::now();

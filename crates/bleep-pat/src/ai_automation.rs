@@ -32,8 +32,8 @@ impl BLEEPWallet {
         governance: Arc<SelfAmendingGovernance>,
         ai_model_path: &str,
     ) -> Self {
+        // Never write signing secrets to stdout, logs, or terminal history.
         let private_key = generate_private_key();
-        println!("New wallet created with private key: {}", private_key);
 
         // Load AI model for insights
         let ai_module = Arc::new(CModule::load(ai_model_path).expect("Failed to load AI model"));

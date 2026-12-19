@@ -8,13 +8,13 @@ function usage() {
   cat <<EOF
 Usage: $0 [--address <BLEEP_ADDRESS>]
 
-This script requests 1,000 test BLEEP from the node faucet and verifies the wallet balance.
+This script requests 10 test BLEEP from the node faucet and verifies the wallet balance.
 
 Environment:
   BLEEP_RPC              RPC endpoint (default: http://127.0.0.1:8545)
 
 Example:
-  $0 --address BLEEP1a3f7b2c9d4e8f1a0b5c6d7e9f2a3b4c5d6e7f8
+  $0 --address BLEEP20000000000000000000000000000000000000000
 EOF
   exit 1
 }
@@ -69,17 +69,15 @@ case "$STATUS_CODE" in
     echo
     echo "Faucet is disabled on this node (HTTP 403)."
     echo "The faucet only runs on standalone dev/test RPC nodes with"
-    echo "BLEEP_FAUCET_ENABLED=true. On a live consensus node, fund the"
-    echo "wallet from a genesis-funded account instead, e.g.:"
-    echo "  ./scripts/fund-and-send-transaction.sh --to $ADDRESS --amount 100"
+    echo "BLEEP_FAUCET_ENABLED=true. Live consensus nodes refuse direct faucet credits."
+    echo "Use a separate funded account to transfer funds, or provision this address in genesis."
     exit 1
     ;;
   409)
     echo
     echo "Faucet refused the drip (HTTP 409): consensus is active on this"
     echo "node, so credits must be committed through the chain."
-    echo "Fund the wallet from a genesis-funded account instead, e.g.:"
-    echo "  ./scripts/fund-and-send-transaction.sh --to $ADDRESS --amount 100"
+    echo "Use a separate funded account to transfer funds, or provision this address in genesis."
     exit 1
     ;;
   *)

@@ -1064,13 +1064,18 @@ fn parse_genesis_prefunds(raw: &[u8], chain_id: &str) -> Result<GenesisPrefunds,
     let mut total_micro = 0u128;
     let mut accounts = Vec::with_capacity(prefund_file.accounts.len());
     for account in prefund_file.accounts {
-        if account.address.trim().is_empty()
-            || account.address.starts_with("bleep:genesis:")
+        bleep_crypto::validate_account_address(&account.address).map_err(|error| {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!("Invalid genesis prefund account address: {error}"),
+            )
+        })?;
+        if account.address.starts_with("bleep:genesis:")
             || !seen.insert(account.address.clone())
         {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::InvalidInput,
-                "Genesis prefund addresses must be non-empty, unique, and not reserved genesis accounts",
+                "Genesis prefund addresses must be unique and not reserved genesis accounts",
             )
             .into());
         }
@@ -1643,7 +1648,7 @@ mod epoch_config_tests {
 
     #[test]
     fn genesis_prefunds_are_chain_bound_unique_and_hash_pinned() {
-        let raw = br#"{"chain_id":"test-chain","accounts":[{"address":"BLEEP1first","balance_micro":"100"},{"address":"BLEEP1second","balance_micro":"200"}]}"#;
+        let raw = br#"{"chain_id":"test-chain","accounts":[{"address":"BLEEP10000000000000000000000000000000000000000","balance_micro":"100"},{"address":"BLEEP21111111111111111111111111111111111111111","balance_micro":"200"}]}"#;
         let prefunds = parse_genesis_prefunds(raw, "test-chain").unwrap();
         assert_eq!(prefunds.total_micro, 300);
         assert_eq!(prefunds.accounts.len(), 2);
@@ -1651,12 +1656,17 @@ mod epoch_config_tests {
 
         assert!(parse_genesis_prefunds(raw, "other-chain").is_err());
         assert!(parse_genesis_prefunds(
-            br#"{"chain_id":"test-chain","accounts":[{"address":"same","balance_micro":"1"},{"address":"same","balance_micro":"2"}]}"#,
+            br#"{"chain_id":"test-chain","accounts":[{"address":"BLEEP10000000000000000000000000000000000000000","balance_micro":"1"},{"address":"BLEEP10000000000000000000000000000000000000000","balance_micro":"2"}]}"#,
             "test-chain"
         )
         .is_err());
         assert!(parse_genesis_prefunds(
-            br#"{"chain_id":"test-chain","accounts":[{"address":"same","balance_micro":"0"}]}"#,
+            br#"{"chain_id":"test-chain","accounts":[{"address":"BLEEP21111111111111111111111111111111111111111","balance_micro":"0"}]}"#,
+            "test-chain"
+        )
+        .is_err());
+        assert!(parse_genesis_prefunds(
+            br#"{"chain_id":"test-chain","accounts":[{"address":"BLEEP1first","balance_micro":"1"}]}"#,
             "test-chain"
         )
         .is_err());

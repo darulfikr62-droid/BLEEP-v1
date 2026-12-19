@@ -114,7 +114,14 @@ impl Transaction {
         }
         let pk_bytes = &self.signature[..SPHINCS_PK_LEN];
         let sig_bytes = &self.signature[SPHINCS_PK_LEN..];
-        if !bleep_crypto::account_address_matches_public_key(&self.sender, pk_bytes) {
+        if !bleep_crypto::account_address_matches_public_key(&self.sender, pk_bytes)
+            || crate::transaction::transaction_execution_receiver(
+                &self.sender,
+                &self.receiver,
+                self.timestamp,
+            )
+            .is_err()
+        {
             return false;
         }
         let payload = match self.version {
@@ -917,6 +924,47 @@ impl Block {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn signed_transfer(receiver: &str) -> Transaction {
+        let (public_key, secret_key) = bleep_crypto::tx_signer::generate_tx_keypair();
+        let sender = bleep_crypto::derive_account_address(&public_key);
+        let chain_id = bleep_crypto::DEFAULT_CHAIN_ID.to_string();
+        let amount = 100;
+        let fee = crate::transaction::MIN_TRANSACTION_FEE;
+        let timestamp = 1_800_000_000;
+        let nonce = 0;
+        let payload = bleep_crypto::tx_signer::tx_payload_v2(
+            &chain_id,
+            &sender,
+            receiver,
+            amount,
+            fee,
+            timestamp,
+            nonce,
+        );
+        let mut signature = public_key;
+        signature.extend_from_slice(
+            &bleep_crypto::tx_signer::sign_tx_payload(&payload, &secret_key).unwrap(),
+        );
+        Transaction {
+            version: 2,
+            chain_id,
+            sender,
+            receiver: receiver.to_owned(),
+            amount,
+            fee,
+            timestamp,
+            nonce,
+            signature,
+        }
+    }
+
+    #[test]
+    fn block_transactions_require_canonical_receivers() {
+        let receiver = format!("BLEEP2{}", "01".repeat(20));
+        assert!(signed_transfer(&receiver).verify_signature());
+        assert!(!signed_transfer("BLEEP2recipient").verify_signature());
+    }
 
     #[test]
     fn test_genesis_block_no_sig_required() {

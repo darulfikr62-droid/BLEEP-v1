@@ -38,15 +38,17 @@ bleep-cli start-node
 
 ### `wallet`
 
-Manage BLEEP wallets (quantum-secure key pairs).
+Manage BLEEP transaction-signing wallets stored in `~/.bleep/wallets.json`.
 
 | Subcommand | Description |
 |------------|-------------|
 | `wallet create` | Generate a version-2 SLH-DSA keypair and BIP-39 recovery phrase |
-| `wallet list` | List all wallets stored in `~/.bleep/wallets.json` |
-| `wallet import <mnemonic>` | Restore a version-2 wallet from its BIP-39 recovery phrase |
-| `wallet export <address>` | Export the encrypted key file for a wallet |
-| `wallet balance <address>` | Query the live BLP balance |
+| `wallet import` | Restore from hidden recovery-phrase and optional BIP-39 passphrase prompts |
+| `wallet import --stdin` | Read the phrase and optional passphrase from up to two stdin lines |
+| `wallet change-password <address>` | Rotate the encryption password and rewrite the key as BWK3 |
+| `wallet export` | Display stored wallet addresses (does not export secrets) |
+| `wallet balance` | Query live RPC state, with an offline local-state fallback |
+| `wallet delete <address>` | Delete a wallet record |
 
 ```bash
 bleep-cli wallet create
@@ -59,12 +61,33 @@ bleep-cli wallet create
 #    [24 words — store offline; anyone with this phrase controls the wallet]
 ```
 
-Wallet creation and import prompt for a password twice. For non-interactive
-use, set `BLEEP_WALLET_PASSWORD` in the process environment. To opt into
-plaintext storage for a disposable dev/test wallet only, set both
-`BLEEP_WALLET_PLAINTEXT_DEV=1` and `BLEEP_NETWORK_MODE=dev` (or `test`).
-Plaintext wallets cannot be unlocked unless that explicit dev/test setting is
-also present.
+Wallet creation and import use hidden prompts for the wallet password and
+require at least 12 characters for new passwords. `BLEEP_WALLET_PASSWORD` is
+available for automation but is visible in the process environment; use it
+only in a suitably protected environment. To feed recovery material to the CLI
+without passing it in process arguments, use Bash's silent `read` built-in and
+pipe the phrase as stdin line one and optional BIP-39 passphrase as line two:
+
+```bash
+# Bash built-ins keep the phrase out of command history, process arguments, and the environment.
+IFS= read -r -s -p "Recovery phrase: " RECOVERY_PHRASE; printf '\n'
+IFS= read -r -s -p "BIP-39 passphrase (blank if none): " BIP39_PASSPHRASE; printf '\n'
+printf '%s\n%s\n' "$RECOVERY_PHRASE" "$BIP39_PASSPHRASE" | bleep-cli wallet import --stdin
+unset RECOVERY_PHRASE BIP39_PASSPHRASE
+```
+
+`--stdin` avoids command-line arguments but does not hide text typed directly
+into its terminal input; use a protected pipe. Do not put a recovery phrase in
+shell history, environment variables, or source files. `--stdin` accepts at
+most 4096 bytes and two lines. Public-testnet
+wallets must use encrypted storage; plaintext development storage is limited
+to an opted-in single-node `dev`, `development`, or `test` network with no P2P
+seeds and a loopback P2P listener. Existing SHA3-derived legacy records and
+older BWK2 key envelopes are upgraded to BWK3 when the CLI unlocks them. The
+legacy password is initially preserved; use `wallet change-password <address>`
+to rotate it. For an unattended password rotation, set both
+`BLEEP_WALLET_PASSWORD` (current password) and `BLEEP_WALLET_NEW_PASSWORD`
+(new password) in a protected environment.
 
 Version-2 wallets derive their SLH-DSA SHAKE-256f keypair from the BIP-39
 phrase and use `BLEEP2` addresses. Legacy `BLEEP1` wallets retain their
@@ -81,16 +104,22 @@ Submit and inspect transactions.
 
 | Subcommand | Description |
 |------------|-------------|
-| `tx send <addr> <amount>` | Sign and submit a BLP transfer |
-| `tx status <tx-hash>` | Query the status of a submitted transaction |
+| `tx send <addr> <amount>` | Sign and submit an integer base-unit transfer |
+| `tx history` | Retrieve transaction history from RPC |
 
 ```bash
-# Transfer 100 BLP
-bleep-cli tx send BLEEP1f4d2c8e... 100
+# Amounts are integer BLEEP base units; use a canonical BLEEP1/BLEEP2 address.
+bleep-cli tx send BLEEP20000000000000000000000000000000000000000 100000000
 
-# Set wallet password via env if wallet is encrypted
-BLEEP_WALLET_PASSWORD="passphrase" bleep-cli tx send BLEEP1... 50
+# Set wallet password via env only for protected automation environments.
+BLEEP_WALLET_PASSWORD="a-long-wallet-password" bleep-cli tx send BLEEP20000000000000000000000000000000000000000 100000000
 ```
+
+Before signing, `tx send` reads `/rpc/health`, uses that node's reported
+`chain_id`, and rejects a conflicting `BLEEP_CHAIN_ID` override. RPC endpoints
+must use HTTPS; plain HTTP is allowed only for localhost or loopback. The CLI
+disables redirects on RPC clients so bearer tokens are never forwarded to a
+redirect target. Keep `BLEEP_JWT_TOKEN` scoped to the selected RPC node.
 
 Write commands require `BLEEP_JWT_TOKEN` to contain a session token issued by
 the target node. Obtain one from `/rpc/auth/register/dapp` or `/rpc/auth/login`.
@@ -105,13 +134,20 @@ Manage validator staking and monitoring.
 
 | Subcommand | Description |
 |------------|-------------|
-| `validator stake --amount <n>` | Queue a signed validator stake transaction |
-| `validator unstake --amount <n>` | Currently unavailable until consensus-based exits are supported |
-| `validator list` | List all active validators and their stakes |
-| `validator status` | Show own validator status and slashing history |
+| `validator stake --amount <n> [--label <label>]` | Submit a signed validator stake transaction |
+| `validator unstake --validator-id <id>` | Submit an authenticated validator exit request |
+| `validator list` | List active validators and their stakes |
+| `validator status [--validator-id <id>]` | Query a validator's status |
+| `validator submit-evidence --evidence-file <file>` | Submit slashing evidence from JSON |
+
+Staking currently requires a legacy `BLEEP1` signing wallet, a server-issued
+`BLEEP_JWT_TOKEN`, and the validator node's hex-encoded
+`BLEEP_VALIDATOR_KYBER_PUBLIC_KEY` and `BLEEP_VALIDATOR_VRF_PUBLIC_KEY`. The
+CLI fetches the node chain ID before signing; the configured RPC transport
+must satisfy the HTTPS/loopback policy described above.
 
 ```bash
-bleep-cli validator stake --amount 10000000   # stake 10 BLP (in microBLEEP)
+bleep-cli validator stake --amount <amount> --label my-validator
 bleep-cli validator list
 bleep-cli validator status
 ```
@@ -160,35 +196,39 @@ bleep-cli zkp <proof-hex-string>
 
 ### `state`
 
-Inspect chain and account state.
+Create and restore local state snapshots.
 
 | Subcommand | Description |
 |------------|-------------|
-| `state account <address>` | Display balance, nonce, and proof for an account |
-| `state root` | Display the current global state root |
+| `state snapshot` | Write a snapshot of the local state database |
+| `state restore --path <file>` | Restore a snapshot using `BLEEP_CHAIN_ID`, or the chain ID selected by `BLEEP_NETWORK_MODE` |
 
 ---
 
 ### `faucet`
 
-Request testnet BLEEP funds.
+Request funds from a node's explicitly enabled dev/test faucet.
 
 | Subcommand | Description |
 |------------|-------------|
-| `faucet request <address>` | Request 10 BLEEP from the testnet faucet |
+| `faucet request <address>` | Request 10 BLEEP from the configured faucet |
 | `faucet status` | Show faucet balance, drip amount, and cooldown |
 
 ```bash
-bleep-cli faucet request BLEEP1a3f7b2c...
-# 💰 Faucet: 10 BLEEP credited to BLEEP1a3f7b2c...
+bleep-cli faucet request BLEEP20000000000000000000000000000000000000000
+# ✅ 10 test BLEEP sent to BLEEP20000000000000000000000000000000000000000. Valid on bleep-testnet-1.
 
 bleep-cli faucet status
-# Drip: 10 BLEEP | Cooldown: 24h | Remaining: 9,980 BLEEP
+# 🚰 Faucet Status:
+#   Balance     : 99990 BLEEP
+#   Drip amount : 10 BLEEP
+#   Cooldown    : 86400 seconds
+#   Total drips : 1
 ```
 
 > Testnet faucet drip: **10 BLEEP** per address per 24 hours.
-> New wallets on testnet automatically request 10 BLEEP on creation.
-> The faucet only answers on standalone dev/test RPC nodes
+> New wallets attempt a faucet request on creation; this can fail without
+> affecting wallet creation. The faucet only answers on standalone dev/test RPC nodes
 > (`BLEEP_FAUCET_ENABLED=true`, no consensus chain attached). On a live
 > consensus node it returns HTTP 409 — fund accounts from a genesis
 > allocation or a transfer instead.
@@ -197,20 +237,24 @@ bleep-cli faucet status
 
 ## Default RPC Endpoint
 
-The CLI targets `http://127.0.0.1:8545` by default. Override with:
+The CLI targets `http://127.0.0.1:8545` by default. Override with `BLEEP_RPC`.
+Cleartext HTTP is allowed only for localhost or loopback; remote RPC endpoints
+must use HTTPS. The endpoint must be an origin URL without a path, query, or
+fragment:
 
 ```bash
-BLEEP_RPC_URL=http://my-node:8545 bleep-cli wallet balance BLEEP1...
+BLEEP_RPC=https://rpc.example.org bleep-cli wallet balance
 ```
 
 ---
 
 ## Wallet Storage
 
-Wallet key material is stored at `~/.bleep/wallets.json` with Unix file
-permissions set to `0600`. Private keys are encrypted at rest with AES-256-GCM
-and an Argon2id-derived key using a random per-wallet salt. The password is
-read from `BLEEP_WALLET_PASSWORD` or prompted interactively when signing.
+Wallet key material is stored at `~/.bleep/wallets.json`. Unix files use mode
+`0600`, and new wallet directories use mode `0700`. Signing keys are encrypted
+at rest with Argon2id and AES-256-GCM using a fresh per-envelope salt and
+nonce (BWK3). New passwords require at least 12 characters; the CLI prompts
+without echo when creating, importing, or unlocking a wallet.
 
 ---
 

@@ -1,189 +1,99 @@
 # BLEEP Token Tutorial
 
-This tutorial shows how to create a wallet address, fund it from the faucet, and transfer BLEEP tokens using `curl` with the BLEEP RPC node.
-
-> These examples assume a local node running on `http://127.0.0.1:8545`.
+This tutorial covers local wallet creation and recovery, account funding, and a signed transfer using the BLEEP CLI.
 
 ## Prerequisites
 
-- A BLEEP node running and listening on port `8545`.
-- `curl` installed.
-- `jq` installed for pretty-printing JSON responses.
-- A local wallet created by `bleep-cli` to generate the BLEEP address and signing key.
+- A BLEEP node running and listening on port `8545` for local development.
+- `cargo` installed to build and run the CLI, plus `curl` and `jq` for optional read-only RPC checks.
+- A server-issued `BLEEP_JWT_TOKEN` for write requests such as transfers.
 
-If you want a full local wallet keypair, build the CLI and run:
+The CLI defaults to `http://127.0.0.1:8545`. Set `BLEEP_RPC` to change the endpoint. Cleartext HTTP is permitted only for localhost/loopback; remote RPC endpoints must use HTTPS. The CLI disables redirects on requests that carry bearer credentials.
 
-```bash
-cargo run -p bleep-cli -- wallet create
-```
+## 1. Create or restore a wallet
 
-This prints a new `BLEEP1...` address and stores the encrypted signing key in `~/.bleep/wallets.json`.
-The CLI prompts for a password (and confirmation); signing prompts for it
-again. For non-interactive use, set `BLEEP_WALLET_PASSWORD` in the process
-environment. Wallet keys are protected with Argon2id and AES-256-GCM.
-
-Plaintext storage is only available for disposable dev/test wallets when both
-`BLEEP_WALLET_PLAINTEXT_DEV=1` and `BLEEP_NETWORK_MODE=dev` (or `test`) are set.
-
-The faucet is disabled by default. To enable it on a private dev/test node,
-start the process with both `BLEEP_FAUCET_ENABLED=true` and
-`BLEEP_NETWORK_MODE=dev`, `development`, `test`, `testnet`, or `pretestnet`.
-It also refuses direct credits when the RPC server is attached to a live
-consensus chain, because a local-only credit would split validator state. The
-endpoint allows one drip per address and client IP per 24 hours, so it is for
-isolated development only—not bulk funding. Use test-only genesis prefunds for
-multi-sender load tests; see [Deployment: Funding TPS benchmark senders](../DEPLOYMENT.md#funding-tps-benchmark-senders).
-
-## 1. Create a BLEEP address
-
-The BLEEP node does not expose an RPC endpoint to create signing keys. Use the local CLI to generate a wallet and derive a BLEEP address:
+Create a BIP-39-backed version-2 SLH-DSA wallet:
 
 ```bash
 cargo run -p bleep-cli -- wallet create
 ```
 
-Example output:
+The CLI stores an encrypted signing key in `~/.bleep/wallets.json`, prompts for a password without echo, and displays the recovery phrase once. New wallet passwords must contain at least 12 characters. Back up the phrase offline; it is not stored in the wallet file.
 
-```text
-✅ Wallet created
-   Address: BLEEP1a3f7b2c9d4e8f1a0b5c6d7e9f2a3b4c5d6e7f8
-```
-
-> Keep the wallet file safe. The wallet contains the SPHINCS+-SHAKE-256 signing key required to submit transfers.
-
-## 2. Fund the address with the faucet
-
-When the node operator explicitly enables the faucet as described above,
-request test BLEEP using the faucet endpoint.
+To restore, use hidden prompts:
 
 ```bash
-curl -X POST http://127.0.0.1:8545/faucet/BLEEP1a3f7b2c9d4e8f1a0b5c6d7e9f2a3b4c5d6e7f8 | jq .
+cargo run -p bleep-cli -- wallet import
 ```
 
-A successful response looks like:
-
-```json
-{
-  "address": "BLEEP1a3f7b2c9d4e8f1a0b5c6d7e9f2a3b4c5d6e7f8",
-  "amount_bleep": 10,
-  "amount_micro": 1000000000,
-  "cooldown_secs": 86400,
-  "message": "10 test BLEEP sent to BLEEP1..."
-}
-```
-
-## 3. Check the balance
-
-Query the live account state with `GET /rpc/state/{address}`.
+To feed recovery material through stdin without placing it in command arguments or the environment, use Bash's silent `read` built-in:
 
 ```bash
-curl http://127.0.0.1:8545/rpc/state/BLEEP1a3f7b2c9d4e8f1a0b5c6d7e9f2a3b4c5d6e7f8 | jq .
+IFS= read -r -s -p "Recovery phrase: " RECOVERY_PHRASE; printf '\n'
+IFS= read -r -s -p "BIP-39 passphrase (blank if none): " BIP39_PASSPHRASE; printf '\n'
+printf '%s\n%s\n' "$RECOVERY_PHRASE" "$BIP39_PASSPHRASE" | \
+  cargo run -p bleep-cli -- wallet import --stdin
+unset RECOVERY_PHRASE BIP39_PASSPHRASE
 ```
 
-Expected response fields:
+Stdin mode does not hide text typed directly into a terminal; Bash's `read -s` hides it. Avoid shell history, process arguments, environment variables, logs, or source files for recovery phrases. The optional BIP-39 passphrase is part of key derivation: using a different passphrase restores a different account.
 
-- `balance`: current balance in BLEEP
-- `nonce`: current account nonce
-- `state_root`: state root hash
-- `block_height`: latest block height
+New mnemonic wallets use canonical `BLEEP2` addresses (`BLEEP2` plus 40 lowercase hexadecimal characters). The separate `bleep-wallet-core` utility creates encrypted legacy `BLEEP1` signing wallets; it does not provide mnemonic recovery or network operations.
 
-## 4. Transfer BLEEP tokens using `curl`
+## 2. Check a balance
 
-The transfer endpoint is `POST /rpc/tx` and accepts a signed `ZKTransaction` JSON payload.
-
-### Strongly recommended: use the built-in CLI sign-and-send flow
-
-If you already created a wallet with `bleep-cli`, the simplest and most reliable way to transfer tokens is:
+The CLI queries live node state and falls back to local RocksDB state if the node is unreachable:
 
 ```bash
-cargo run -p bleep-cli -- tx send --to BLEEP1f4d2c8e1b3a6d7e9c0f1a2b3c4d5e6f7a8b9c0 --amount 100
+cargo run -p bleep-cli -- wallet balance
 ```
 
-This command automatically:
-
-- loads your wallet from `~/.bleep/wallets.json`
-- signs the transaction with your SPHINCS+ secret key
-- posts the signed transaction to `http://127.0.0.1:8545/rpc/tx`
-
-If your wallet is encrypted with a password, set it before running the command:
+A read-only RPC check is also available:
 
 ```bash
-export BLEEP_WALLET_PASSWORD="your-wallet-password"
-cargo run -p bleep-cli -- tx send --to <recipient> --amount 100
+curl "${BLEEP_RPC:-http://127.0.0.1:8545}/rpc/state/BLEEP20000000000000000000000000000000000000000" | jq .
 ```
 
-### Raw transaction format (advanced)
+Balances are represented in 8-decimal base units (`100,000,000` base units per BLEEP); the CLI formats live balances as BLEEP.
 
-If you need to submit a transaction manually, the JSON payload must include:
+## 3. Fund a development account
 
-- `sender` — sender BLEEP address
-- `receiver` — destination BLEEP address
-- `amount` — integer amount of BLEEP to send
-- `timestamp` — UNIX timestamp in seconds
-- `signature` — byte array of the sender public key followed by the SPHINCS+ detached signature
+The faucet is disabled unless `BLEEP_FAUCET_ENABLED=true` is set on a development/test network. It is intended only for isolated development: it refuses direct credits when the RPC server is attached to a live consensus chain, and enforces per-address and per-IP cooldowns. Public testnet funding is not promised.
 
-Example transaction payload file:
+For a standalone development node with the faucet explicitly enabled, request a drip with a canonical address:
 
 ```bash
-cat > tx.json <<'EOF'
-{
-  "sender": "BLEEP1a3f7b2c9d4e8f1a0b5c6d7e9f2a3b4c5d6e7f8",
-  "receiver": "BLEEP1f4d2c8e1b3a6d7e9c0f1a2b3c4d5e6f7a8b9c0",
-  "amount": 100,
-  "timestamp": 1700000000,
-  "signature": [
-    10, 23, 45, 255, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11,
-    ...
-  ]
-}
-EOF
+curl -X POST "${BLEEP_RPC:-http://127.0.0.1:8545}/faucet/BLEEP20000000000000000000000000000000000000000" | jq .
 ```
 
-> The `signature` must be generated by the sender's SPHINCS+ secret key and must start with the sender's SPHINCS+ public key bytes.
+The configured drip is 10 BLEEP. A newly created CLI wallet also attempts a faucet request, but wallet creation succeeds even if the faucet is unavailable.
 
-### Submit the signed transaction
+## 4. Submit a signed transfer
+
+Use `tx send` to fetch the node's chain ID and account nonce, sign the transaction locally, and submit it through the authenticated RPC endpoint:
 
 ```bash
-curl -X POST http://127.0.0.1:8545/rpc/tx \
-  -H "Content-Type: application/json" \
-  -d @tx.json | jq .
+export BLEEP_JWT_TOKEN="<server-issued-session-token>"
+cargo run -p bleep-cli -- tx send BLEEP20000000000000000000000000000000000000000 100000000
 ```
 
-A successful submission returns:
+`tx send` takes a canonical recipient address and an integer amount in base units (the example is 1 BLEEP). The CLI unlocks the local wallet, validates the sender/key binding and transaction authorization, uses the chain ID reported by `/rpc/health`, and rejects a conflicting `BLEEP_CHAIN_ID` override. Obtain a session token through the target node's registration/login endpoints; `BLEEP_JWT_SECRET` is a node secret, not a CLI session token.
 
-```json
-{
-  "tx_id": "BLEEP1...:BLEEP1...:100:1700000000",
-  "status": "accepted"
-}
-```
+For unattended use, `BLEEP_WALLET_PASSWORD` can provide the wallet password, but environment variables may be visible to other processes and should only be used in a protected environment. The CLI does not follow redirects on authenticated requests.
+
+Do not submit fabricated or unsigned JSON to `POST /rpc/tx`. Transaction signatures cover the chain ID, sender, receiver, amount, fee, timestamp, and nonce; use the CLI so those fields are built and signed consistently.
 
 ## 5. Verify the transfer
 
-Check the sender and receiver balances after the transaction is accepted.
+Check account state or transaction history after submission:
 
 ```bash
-curl http://127.0.0.1:8545/rpc/state/BLEEP1a3f7b2c9d4e8f1a0b5c6d7e9f2a3b4c5d6e7f8 | jq .
-curl http://127.0.0.1:8545/rpc/state/BLEEP1f4d2c8e1b3a6d7e9c0f1a2b3c4d5e6f7a8b9c0 | jq .
+curl "${BLEEP_RPC:-http://127.0.0.1:8545}/rpc/state/BLEEP20000000000000000000000000000000000000000" | jq .
+curl "${BLEEP_RPC:-http://127.0.0.1:8545}/rpc/tx/history" | jq .
 ```
 
-## 6. Optional: faucet status and node health
-
-Check faucet availability:
+The RPC health endpoint reports the chain ID used for signing:
 
 ```bash
-curl http://127.0.0.1:8545/faucet/status | jq .
+curl "${BLEEP_RPC:-http://127.0.0.1:8545}/rpc/health" | jq .
 ```
-
-Check node health:
-
-```bash
-curl http://127.0.0.1:8545/rpc/health | jq .
-```
-
-## Notes
-
-- The node accepts raw signed transactions at `/rpc/tx`.
-- `signature` is a JSON array of raw byte values, not a base64 string.
-- If you prefer a wallet-backed workflow, use `cargo run -p bleep-cli -- tx send --to <addr> --amount <n>` to sign and submit transactions automatically.
-- Faucet drips are rate-limited to one request per address and one request per IP every 24 hours.

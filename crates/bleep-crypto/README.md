@@ -107,9 +107,12 @@ let plaintext = qs.decrypt(&ciphertext, &dk)?;
 use bleep_crypto::{mnemonic_to_bleep_seed, validate_mnemonic};
 
 let seed = mnemonic_to_bleep_seed("word1 word2 … word24", "")?;
+// `seed` is a zeroizing 32-byte wrapper; keep it protected through derivation.
 ```
 
-Supports 12, 15, 18, 21, and 24-word mnemonics per BIP-39 spec.
+Supports 12, 15, 18, 21, and 24-word mnemonics per BIP-39 spec. The 64-byte
+BIP-39 master seed and the reduced BLEEP derivation seed are returned in
+zeroizing wrappers.
 
 ### `tx_signer` — Transaction Signing
 

@@ -8,6 +8,57 @@
 //!   - `validator status`  — show own validator status and slashing history
 
 use clap::{Parser, Subcommand};
+use std::net::IpAddr;
+
+/// Reject cleartext RPC except for loopback development endpoints. The CLI may
+/// send bearer session tokens, so a non-local `http://` URL is never safe.
+pub fn validate_rpc_transport(endpoint: &str) -> Result<(), String> {
+    let url = reqwest::Url::parse(endpoint)
+        .map_err(|error| format!("Invalid BLEEP_RPC URL: {error}"))?;
+    if !url.username().is_empty() || url.password().is_some() {
+        return Err("BLEEP_RPC must not embed credentials in its URL".into());
+    }
+    if url.scheme() == "https" {
+        return Ok(());
+    }
+
+    let serialized_host = url.host_str().unwrap_or_default();
+    let host = serialized_host
+        .strip_prefix('[')
+        .and_then(|host| host.strip_suffix(']'))
+        .unwrap_or(serialized_host);
+    let loopback = host.eq_ignore_ascii_case("localhost")
+        || host
+            .parse::<IpAddr>()
+            .map(|address| address.is_loopback())
+            .unwrap_or(false);
+    if url.scheme() == "http" && loopback {
+        return Ok(());
+    }
+
+    Err("BLEEP_RPC must use HTTPS except for localhost/loopback development".into())
+}
+
+/// Resolve the chain ID reported by the node, rejecting an explicit local
+/// override that would cause the wallet to sign for a different chain.
+pub fn validate_rpc_chain_id(reported: &str, configured: Option<&str>) -> Result<String, String> {
+    let reported = reported.trim();
+    if reported.is_empty() {
+        return Err("RPC health response did not include a chain_id".into());
+    }
+    if let Some(configured) = configured {
+        let configured = configured.trim();
+        if configured.is_empty() {
+            return Err("BLEEP_CHAIN_ID must not be empty".into());
+        }
+        if configured != reported {
+            return Err(format!(
+                "BLEEP_CHAIN_ID '{configured}' does not match RPC chain '{reported}'"
+            ));
+        }
+    }
+    Ok(reported.to_owned())
+}
 
 #[derive(Parser)]
 #[command(name = "bleep-cli")]
@@ -107,12 +158,20 @@ pub enum WalletCommand {
     Create,
     /// Query balance from /rpc/state (offline fallback to local RocksDB)
     Balance,
-    /// Restore a version-2 SLH-DSA wallet from a BIP-39 recovery phrase
-    Import { phrase: String },
+    /// Restore a version-2 SLH-DSA wallet from a hidden recovery-phrase prompt
+    /// or from two newline-delimited stdin values (phrase, optional BIP-39 passphrase).
+    Import {
+        /// Read the recovery phrase and optional BIP-39 passphrase from stdin.
+        /// The phrase is never accepted as a command-line argument.
+        #[arg(long)]
+        stdin: bool,
+    },
     /// Export wallet addresses
     Export,
     /// Delete a wallet by address
     Delete { address: String },
+    /// Change a wallet password and upgrade it to the current BWK3 envelope
+    ChangePassword { address: String },
 }
 
 // ── Transactions ──────────────────────────────────────────────────────────────
@@ -421,4 +480,43 @@ pub enum BlockCommand {
     Get { identifier: String },
     /// Validate a block by hash
     Validate { hash: String },
+}
+
+#[cfg(test)]
+mod wallet_cli_security_tests {
+    use super::{validate_rpc_chain_id, validate_rpc_transport, Cli};
+    use clap::Parser;
+
+    #[test]
+    fn mnemonic_import_never_accepts_a_phrase_as_a_cli_argument() {
+        assert!(Cli::try_parse_from([
+            "bleep-cli",
+            "wallet",
+            "import",
+            "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about",
+        ])
+        .is_err());
+        assert!(Cli::try_parse_from(["bleep-cli", "wallet", "import", "--stdin"]).is_ok());
+    }
+
+    #[test]
+    fn rpc_transport_allows_https_and_loopback_only() {
+        assert!(validate_rpc_transport("https://rpc.example.org").is_ok());
+        assert!(validate_rpc_transport("http://127.0.0.1:8545").is_ok());
+        assert!(validate_rpc_transport("http://[::1]:8545").is_ok());
+        assert!(validate_rpc_transport("http://localhost:8545").is_ok());
+        assert!(validate_rpc_transport("http://rpc.example.org").is_err());
+        assert!(validate_rpc_transport("ftp://127.0.0.1").is_err());
+        assert!(validate_rpc_transport("https://user:password@rpc.example.org").is_err());
+    }
+
+    #[test]
+    fn wallet_signing_uses_reported_chain_id_and_rejects_override_mismatch() {
+        assert_eq!(
+            validate_rpc_chain_id(" BLEEP-Testnet ", None).unwrap(),
+            "BLEEP-Testnet"
+        );
+        assert!(validate_rpc_chain_id("BLEEP-Testnet", Some("BLEEP-PreTestnet-001")).is_err());
+        assert!(validate_rpc_chain_id("", None).is_err());
+    }
 }

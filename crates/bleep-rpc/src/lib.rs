@@ -4136,6 +4136,15 @@ fn faucet_drip(
                     )) as Box<dyn warp::Reply + Send>;
                 }
 
+                if let Err(error) = bleep_crypto::validate_account_address(&address) {
+                    return Box::new(warp::reply::with_status(
+                        warp::reply::json(&ErrResp {
+                            error: format!("Invalid faucet account address: {error}"),
+                        }),
+                        warp::http::StatusCode::BAD_REQUEST,
+                    )) as Box<dyn warp::Reply + Send>;
+                }
+
                 let now = now_secs();
                 let ip = peer
                     .map(|socket| socket.ip().to_string())
@@ -5293,6 +5302,14 @@ mod tests {
     use std::sync::{Arc, RwLock};
     use warp::test::request;
 
+    const TEST_RECIPIENT: &str = "BLEEP10000000000000000000000000000000000000000";
+    const TEST_FAUCET_ADDRESS: &str = "BLEEP1aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    const TEST_FAUCET_PEER_FIRST: &str = "BLEEP1bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+    const TEST_FAUCET_PEER_SECOND: &str = "BLEEP1cccccccccccccccccccccccccccccccccccccccc";
+    const TEST_TESTNET_ADDRESS: &str = "BLEEP1dddddddddddddddddddddddddddddddddddddddd";
+    const TEST_EXPLORER_ADDRESS: &str = "BLEEP1eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee";
+    const TEST_EXPIRED_FAUCET_ADDRESS: &str = "BLEEP1ffffffffffffffffffffffffffffffffffffffff";
+
     #[test]
     fn transaction_signature_accepts_legacy_bytes_and_compact_base64() {
         let fields = serde_json::json!({
@@ -5709,7 +5726,7 @@ mod tests {
         let (public_key, secret_key) = generate_tx_keypair();
         let sender = bleep_crypto::derive_account_address(&public_key);
         state_mgr.lock().set_balance(&sender, 10_000).unwrap();
-        let receiver = "BLEEP1receiver".to_string();
+        let receiver = TEST_RECIPIENT.to_string();
         let amount = 123u64;
         let timestamp = now_secs();
         let chain_id = bleep_crypto::DEFAULT_CHAIN_ID.to_string();
@@ -5845,7 +5862,7 @@ mod tests {
                 .with_p2p_node(Arc::clone(&first_node)),
         );
         let chain_id = bleep_crypto::DEFAULT_CHAIN_ID;
-        let receiver = "BLEEP1gossip-recipient";
+        let receiver = TEST_RECIPIENT;
         let amount = 5;
         let fee = bleep_core::transaction::MIN_TRANSACTION_FEE;
         let timestamp = now_secs().saturating_sub(20);
@@ -5960,7 +5977,7 @@ mod tests {
         );
         let (public_key, secret_key) = generate_tx_keypair();
         let sender = bleep_crypto::derive_account_address(&public_key);
-        let receiver = "BLEEP1nonce-recipient".to_string();
+        let receiver = TEST_RECIPIENT.to_string();
         let chain_id = bleep_crypto::DEFAULT_CHAIN_ID.to_string();
         let timestamp = now_secs();
         let nonce = 0;
@@ -6040,7 +6057,7 @@ mod tests {
             .method("POST")
             .path("/rpc/mint")
             .header("authorization", bearer.as_str())
-            .json(&serde_json::json!({"address": "BLEEP1target", "amount": 1}))
+            .json(&serde_json::json!({"address": TEST_RECIPIENT, "amount": 1}))
             .reply(&routes)
             .await;
         assert_eq!(mint.status(), warp::http::StatusCode::FORBIDDEN);
@@ -6073,9 +6090,52 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn faucet_rejects_noncanonical_account_addresses_without_consuming_funds() {
+        let _network_mode_guard = FAUCET_NETWORK_MODE_LOCK.lock().await;
+        let previous_network_mode = std::env::var_os("BLEEP_NETWORK_MODE");
+        let previous_faucet_enabled = std::env::var_os("BLEEP_FAUCET_ENABLED");
+        std::env::set_var("BLEEP_NETWORK_MODE", "test");
+        std::env::set_var("BLEEP_FAUCET_ENABLED", "true");
+
+        let state_mgr = Arc::new(Mutex::new(StateManager::new()));
+        let rpc_state = RpcState::new().with_state_manager(Arc::clone(&state_mgr));
+        let initial_faucet_balance = rpc_state
+            .faucet_balance
+            .load(std::sync::atomic::Ordering::Relaxed);
+        let routes = rpc_routes_with_state(rpc_state.clone());
+        let response = request()
+            .method("POST")
+            .path("/faucet/not-an-account")
+            .reply(&routes)
+            .await;
+
+        if let Some(network_mode) = previous_network_mode {
+            std::env::set_var("BLEEP_NETWORK_MODE", network_mode);
+        } else {
+            std::env::remove_var("BLEEP_NETWORK_MODE");
+        }
+        if let Some(enabled) = previous_faucet_enabled {
+            std::env::set_var("BLEEP_FAUCET_ENABLED", enabled);
+        } else {
+            std::env::remove_var("BLEEP_FAUCET_ENABLED");
+        }
+
+        assert_eq!(response.status(), warp::http::StatusCode::BAD_REQUEST);
+        assert_eq!(state_mgr.lock().get_balance("not-an-account"), 0);
+        assert_eq!(
+            rpc_state
+                .faucet_balance
+                .load(std::sync::atomic::Ordering::Relaxed),
+            initial_faucet_balance
+        );
+        assert!(rpc_state.faucet_drips.lock().is_empty());
+        assert!(rpc_state.faucet_ip_drips.lock().is_empty());
+    }
+
+    #[tokio::test]
     async fn faucet_refuses_uncommitted_credit_when_consensus_is_active() {
         let _network_mode_guard = FAUCET_NETWORK_MODE_LOCK.lock().await;
-        let address = "BLEEP1faucetaddress".to_string();
+        let address = TEST_FAUCET_ADDRESS.to_string();
 
         let state_mgr = Arc::new(Mutex::new(StateManager::new()));
         let tx_pool = TransactionPool::new(10);
@@ -6137,7 +6197,7 @@ mod tests {
         rpc_state
             .faucet_drips
             .lock()
-            .insert("expired-address".into(), expired_at);
+            .insert(TEST_EXPIRED_FAUCET_ADDRESS.into(), expired_at);
         rpc_state
             .faucet_ip_drips
             .lock()
@@ -6146,7 +6206,7 @@ mod tests {
 
         let first = request()
             .method("POST")
-            .path("/faucet/BLEEP1faucet-peer-first")
+            .path(&format!("/faucet/{TEST_FAUCET_PEER_FIRST}"))
             .remote_addr(peer)
             .header("x-forwarded-for", "10.0.0.1")
             .reply(&routes)
@@ -6155,7 +6215,7 @@ mod tests {
 
         let second = request()
             .method("POST")
-            .path("/faucet/BLEEP1faucet-peer-second")
+            .path(&format!("/faucet/{TEST_FAUCET_PEER_SECOND}"))
             .remote_addr(peer)
             .header("x-forwarded-for", "10.0.0.2")
             .reply(&routes)
@@ -6174,14 +6234,14 @@ mod tests {
 
         assert_eq!(second.status(), warp::http::StatusCode::TOO_MANY_REQUESTS);
         assert_eq!(
-            state_mgr.lock().get_balance("BLEEP1faucet-peer-first"),
+            state_mgr.lock().get_balance(TEST_FAUCET_PEER_FIRST),
             RpcState::FAUCET_DRIP_AMOUNT as u128
         );
-        assert_eq!(state_mgr.lock().get_balance("BLEEP1faucet-peer-second"), 0);
+        assert_eq!(state_mgr.lock().get_balance(TEST_FAUCET_PEER_SECOND), 0);
         assert!(!rpc_state
             .faucet_drips
             .lock()
-            .contains_key("expired-address"));
+            .contains_key(TEST_EXPIRED_FAUCET_ADDRESS));
         assert!(!rpc_state.faucet_ip_drips.lock().contains_key("192.0.2.99"));
     }
 
@@ -6192,7 +6252,7 @@ mod tests {
         let previous_faucet_enabled = std::env::var_os("BLEEP_FAUCET_ENABLED");
         std::env::set_var("BLEEP_NETWORK_MODE", "testnet");
         std::env::set_var("BLEEP_FAUCET_ENABLED", "true");
-        let address = "BLEEP1public-testnet";
+        let address = TEST_TESTNET_ADDRESS;
         let state_manager = Arc::new(Mutex::new(StateManager::new()));
         let routes =
             rpc_routes_with_state(RpcState::new().with_state_manager(Arc::clone(&state_manager)));
@@ -6223,12 +6283,12 @@ mod tests {
 
     #[tokio::test]
     async fn explorer_routes_read_live_canonical_chain_data() {
-        let address = "BLEEP1explorer-address".to_string();
+        let address = TEST_EXPLORER_ADDRESS.to_string();
         let tx = bleep_core::block::Transaction {
             version: 1,
             chain_id: bleep_crypto::DEFAULT_CHAIN_ID.to_string(),
             sender: address.clone(),
-            receiver: "BLEEP1recipient".to_string(),
+            receiver: TEST_RECIPIENT.to_string(),
             amount: 123,
             fee: 0,
             timestamp: 1_700_000_000,
@@ -6391,6 +6451,8 @@ mod tests {
 #[cfg(test)]
 mod tests_sprint8 {
     use super::*;
+
+    const TEST_RECIPIENT: &str = "BLEEP10000000000000000000000000000000000000000";
 
     #[tokio::test]
     async fn unbound_operator_cannot_unstake_another_validators_identity() {
@@ -6597,7 +6659,7 @@ mod tests_sprint8 {
 
         let (sender_public_key, sender_secret_key) = generate_tx_keypair();
         let sender = bleep_crypto::derive_account_address(&sender_public_key);
-        let receiver = "BLEEP1bootstrap-smoke-recipient";
+        let receiver = TEST_RECIPIENT;
         let chain_id = bleep_crypto::DEFAULT_CHAIN_ID;
         let amount = 1;
         let timestamp = now_secs();

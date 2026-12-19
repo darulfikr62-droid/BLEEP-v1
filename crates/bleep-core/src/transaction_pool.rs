@@ -535,6 +535,8 @@ mod tests {
     use proptest::prelude::*;
     use sha3::Sha3_256;
 
+    const TEST_RECEIVER: &str = "BLEEP10000000000000000000000000000000000000000";
+
     fn test_state() -> StateManager {
         static NEXT_STATE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let path = std::env::temp_dir().join(format!(
@@ -606,6 +608,11 @@ mod tests {
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap_or_default()
             .as_secs();
+        let receiver = if bleep_crypto::validate_account_address(receiver).is_ok() {
+            receiver.to_owned()
+        } else {
+            TEST_RECEIVER.to_owned()
+        };
         let timestamp = if current_time.abs_diff(timestamp) > 30 {
             current_time.saturating_add(timestamp % 20)
         } else {
@@ -613,7 +620,7 @@ mod tests {
         };
         let chain_id = bleep_crypto::DEFAULT_CHAIN_ID.to_string();
         let payload = bleep_crypto::tx_signer::tx_payload_v2(
-            &chain_id, sender, receiver, amount, fee, timestamp, nonce,
+            &chain_id, sender, &receiver, amount, fee, timestamp, nonce,
         );
         let sig = sign_tx_payload(&payload, sk).expect("sign");
         let mut signature = Vec::with_capacity(pk.len() + sig.len());
@@ -1056,8 +1063,18 @@ mod tests {
     #[tokio::test]
     async fn test_self_transfer_rejected() {
         let pool = TransactionPool::new(100);
-        let mut tx = make_signed_tx("alice", "alice", 100, 1_700_000_032);
-        tx.receiver = tx.sender.clone();
+        let (public_key, secret_key) = generate_tx_keypair();
+        let sender = bleep_crypto::derive_account_address(&public_key);
+        let tx = make_signed_tx_with_key(
+            &public_key,
+            &secret_key,
+            &sender,
+            &sender,
+            100,
+            1,
+            1_700_000_032,
+            0,
+        );
         assert!(!pool.add_transaction(tx).await);
     }
 

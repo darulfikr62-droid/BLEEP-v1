@@ -318,6 +318,7 @@ pub fn transaction_execution_receiver(
     match parse_validator_stake_receiver(receiver)? {
         Some(action) => Ok(validator_bond_account(&action.label, timestamp)),
         None => {
+            bleep_crypto::validate_account_address(receiver)?;
             if sender == receiver {
                 return Err(format!("Self-transfer rejected for {sender}"));
             }
@@ -357,7 +358,10 @@ impl ZKTransaction {
     /// Verify the versioned transaction signature and bind its key to `sender`.
     pub fn verify_account_authorization(&self) -> bool {
         const SPHINCS_PK_LEN: usize = 64;
-        if self.chain_id.is_empty() || self.signature.len() <= SPHINCS_PK_LEN {
+        if self.chain_id.trim().is_empty()
+            || bleep_crypto::validate_account_address(&self.sender).is_err()
+            || self.signature.len() <= SPHINCS_PK_LEN
+        {
             return false;
         }
         let (pk_bytes, sig_bytes) = self.signature.split_at(SPHINCS_PK_LEN);
@@ -378,14 +382,20 @@ impl ZKTransaction {
                     self.timestamp,
                     self.nonce,
                 ),
-                Ok(None) => bleep_crypto::tx_signer::tx_payload(
-                    &self.chain_id,
-                    &self.sender,
-                    &self.receiver,
-                    self.amount,
-                    self.timestamp,
-                    self.nonce,
-                ),
+                Ok(None)
+                    if bleep_crypto::validate_account_address(&self.receiver).is_ok()
+                        && self.receiver != self.sender =>
+                {
+                    bleep_crypto::tx_signer::tx_payload(
+                        &self.chain_id,
+                        &self.sender,
+                        &self.receiver,
+                        self.amount,
+                        self.timestamp,
+                        self.nonce,
+                    )
+                }
+                Ok(None) => return false,
                 Err(_) => return false,
             },
             2 if self.fee > 0 => match parse_validator_stake_receiver(&self.receiver) {
@@ -402,15 +412,21 @@ impl ZKTransaction {
                     self.timestamp,
                     self.nonce,
                 ),
-                Ok(None) => bleep_crypto::tx_signer::tx_payload_v2(
-                    &self.chain_id,
-                    &self.sender,
-                    &self.receiver,
-                    self.amount,
-                    self.fee,
-                    self.timestamp,
-                    self.nonce,
-                ),
+                Ok(None)
+                    if bleep_crypto::validate_account_address(&self.receiver).is_ok()
+                        && self.receiver != self.sender =>
+                {
+                    bleep_crypto::tx_signer::tx_payload_v2(
+                        &self.chain_id,
+                        &self.sender,
+                        &self.receiver,
+                        self.amount,
+                        self.fee,
+                        self.timestamp,
+                        self.nonce,
+                    )
+                }
+                Ok(None) => return false,
                 Err(_) => return false,
             },
             _ => return false,
@@ -511,5 +527,93 @@ impl TransactionManager {
                 println!("❌ Invalid transaction rejected.");
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod account_authorization_tests {
+    use super::*;
+    use bleep_crypto::tx_signer::{generate_tx_keypair, sign_tx_payload, tx_payload_v2};
+
+    fn signed_v2_transaction(receiver: &str) -> ZKTransaction {
+        let (public_key, secret_key) = generate_tx_keypair();
+        let sender = bleep_crypto::derive_account_address(&public_key);
+        let chain_id = bleep_crypto::DEFAULT_CHAIN_ID.to_string();
+        let amount = 100;
+        let fee = MIN_TRANSACTION_FEE;
+        let timestamp = 1_800_000_000;
+        let nonce = 7;
+        let payload = tx_payload_v2(
+            &chain_id,
+            &sender,
+            receiver,
+            amount,
+            fee,
+            timestamp,
+            nonce,
+        );
+        let detached = sign_tx_payload(&payload, &secret_key).unwrap();
+        let mut signature = public_key;
+        signature.extend_from_slice(&detached);
+        ZKTransaction {
+            version: 2,
+            chain_id,
+            sender,
+            receiver: receiver.to_owned(),
+            amount,
+            fee,
+            timestamp,
+            nonce,
+            signature,
+        }
+    }
+
+    #[test]
+    fn account_authorization_binds_sender_and_requires_a_canonical_recipient() {
+        let receiver = format!("BLEEP2{}", "01".repeat(20));
+        let tx = signed_v2_transaction(&receiver);
+        assert!(tx.verify_account_authorization());
+
+        let mut wrong_sender = tx.clone();
+        wrong_sender.sender = format!("BLEEP1{}", "02".repeat(20));
+        assert!(!wrong_sender.verify_account_authorization());
+
+        let invalid_recipient = signed_v2_transaction("BLEEP2recipient");
+        assert!(!invalid_recipient.verify_account_authorization());
+    }
+
+    #[test]
+    fn signed_self_transfers_are_rejected() {
+        let (public_key, secret_key) = generate_tx_keypair();
+        let sender = bleep_crypto::derive_account_address(&public_key);
+        let chain_id = bleep_crypto::DEFAULT_CHAIN_ID.to_string();
+        let amount = 100;
+        let fee = MIN_TRANSACTION_FEE;
+        let timestamp = 1_800_000_001;
+        let nonce = 8;
+        let payload = tx_payload_v2(
+            &chain_id,
+            &sender,
+            &sender,
+            amount,
+            fee,
+            timestamp,
+            nonce,
+        );
+        let detached = sign_tx_payload(&payload, &secret_key).unwrap();
+        let mut signature = public_key;
+        signature.extend_from_slice(&detached);
+        let tx = ZKTransaction {
+            version: 2,
+            chain_id,
+            sender: sender.clone(),
+            receiver: sender,
+            amount,
+            fee,
+            timestamp,
+            nonce,
+            signature,
+        };
+        assert!(!tx.verify_account_authorization());
     }
 }

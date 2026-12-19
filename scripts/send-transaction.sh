@@ -6,15 +6,16 @@ RPC="${BLEEP_RPC:-http://127.0.0.1:8545}"
 
 function usage() {
   cat <<EOF
-Usage: $0 --to <BLEEP_ADDRESS> --amount <BLEEP_AMOUNT>
+Usage: $0 --to <BLEEP_ADDRESS> --amount <INTEGER_BASE_UNITS>
 
 Environment:
   BLEEP_RPC              RPC endpoint (default: http://127.0.0.1:8545)
-  BLEEP_WALLET_PASSWORD  Wallet passphrase if your wallet is encrypted
+  BLEEP_WALLET_PASSWORD  Wallet password if encrypted
+  BLEEP_JWT_TOKEN        Server-issued session token for transaction submission
 
-Example:
-  BLEEP_WALLET_PASSWORD="correct horse battery staple" \
-  $0 --to BLEEP1a3f7b2c9d4e8f1a0b5c6d7e9f2a3b4c5d6e7f8 --amount 1000
+Example (1 BLEEP = 100,000,000 base units):
+  BLEEP_WALLET_PASSWORD="correct-horse-battery-staple" \
+  $0 --to BLEEP20000000000000000000000000000000000000000 --amount 100000000
 EOF
   exit 1
 }
@@ -53,5 +54,5 @@ if ! curl -sS --fail --connect-timeout 5 "$RPC/rpc/health" >/dev/null; then
   exit 1
 fi
 
-echo "Submitting transaction to $TO for amount $AMOUNT BLEEP..."
-"$BIN" tx send --to "$TO" --amount "$AMOUNT"
+echo "Submitting transaction to $TO for amount $AMOUNT base units..."
+"$BIN" tx send "$TO" "$AMOUNT"

@@ -40,13 +40,14 @@ Requires a **fresh state directory** (first startup only).
 {
   "chain_id": "BLEEP-Testnet",
   "accounts": [
-    { "address": "BLEEP…40-hex-chars…", "balance_micro": "10000000000000" }
+    { "address": "BLEEP10000000000000000000000000000000000000000", "balance_micro": "10000000000000" }
   ]
 }
 ```
 
 Rules enforced at startup: chain id must match the configured network, balances
-are positive `u128` strings, addresses unique and non-reserved, and
+are positive `u128` strings, addresses must be canonical `BLEEP1`/`BLEEP2`
+plus 40 lowercase hexadecimal characters, unique and non-reserved, and
 `initial supply + prefund total <= 200M BLP` cap. Dev/test modes only.
 
 ## Genesis-admin authentication

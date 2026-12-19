@@ -11,11 +11,23 @@ echo "===================================="
 echo "📡 Checking BLEEP node status..."
 if ! curl -s --connect-timeout 5 http://127.0.0.1:8545/rpc/health >/dev/null; then
     echo "❌ BLEEP node not running. Please start it first:"
+    echo "   export BLEEP_SENDER_ADDRESS=BLEEP1<40-lowercase-hex-characters>"
     echo "   export SEPOLIA_BLEEP_FULFILL_ADDR=<deployed-sepolia-contract>"
     echo "   ./target/release/bleep"
     exit 1
 fi
 echo "✅ BLEEP node is running"
+
+# Require the sender's real, canonical BLEEP account address.
+if [[ -z "${BLEEP_SENDER_ADDRESS:-}" ]]; then
+    echo "❌ BLEEP_SENDER_ADDRESS must be set to the BLEEP account submitting this intent."
+    echo "   export BLEEP_SENDER_ADDRESS=BLEEP1<40-lowercase-hex-characters>"
+    exit 1
+fi
+if [[ ! "$BLEEP_SENDER_ADDRESS" =~ ^BLEEP[12][0-9a-f]{40}$ ]]; then
+    echo "❌ BLEEP_SENDER_ADDRESS must be BLEEP1 or BLEEP2 followed by 40 lowercase hex characters."
+    exit 1
+fi
 
 # Require a real Sepolia contract address
 if [[ -z "${SEPOLIA_BLEEP_FULFILL_ADDR:-}" ]]; then
@@ -82,21 +94,21 @@ echo "✅ RPC auth token generated"
 
 echo ""
 echo "📝 Step 1: Submit an interchain intent"
-echo "Transferring 1 BLEEP to Ethereum address 0x742d35Cc6634C0532925a3b844Bc454e4438f44e"
+echo "Transferring 1 BLEEP from $BLEEP_SENDER_ADDRESS to Ethereum address 0x742d35Cc6634C0532925a3b844Bc454e4438f44e"
 
 INTENT_RESPONSE=$(curl -s -X POST http://127.0.0.1:8545/rpc/connect/intent \
   -H "Content-Type: application/json" \
   -H "Authorization: Bearer $JWT_TOKEN" \
-  -d '{
-    "source_chain": "BLEEP",
-    "dest_chain": "Ethereum",
-    "source_amount": 1000000000000000000,
-    "min_dest_amount": 900000000000000000,
-    "sender_address": "BLEEP1test1234567890abcdef1234567890abcdef12345678",
-    "recipient_address": "0x742d35Cc6634C0532925a3b844Bc454e4438f44e",
-    "max_solver_reward_bps": 50,
-    "slippage_tolerance_bps": 100
-  }')
+  -d "{
+    \"source_chain\": \"BLEEP\",
+    \"dest_chain\": \"Ethereum\",
+    \"source_amount\": 1000000000000000000,
+    \"min_dest_amount\": 900000000000000000,
+    \"sender_address\": \"$BLEEP_SENDER_ADDRESS\",
+    \"recipient_address\": \"0x742d35Cc6634C0532925a3b844Bc454e4438f44e\",
+    \"max_solver_reward_bps\": 50,
+    \"slippage_tolerance_bps\": 100
+  }")
 
 echo "Intent submission response:"
 echo "$INTENT_RESPONSE" | jq .
