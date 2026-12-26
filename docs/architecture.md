@@ -2,7 +2,7 @@
 
 **Version:** 1.0
 
-This document provides the definitive top-level architectural reference for the BLEEP V1 codebase. For a narrative introduction, see [`docs/architecture.md`](./docs/architecture.md). For component-level details, see each crate's `README.md`.
+This document provides the definitive top-level architectural reference for the BLEEP V1 codebase. For a narrative introduction, see the [root README](../README.md#architecture). For component-level details, see each crate's `README.md`.
 
 ---
 
@@ -200,7 +200,9 @@ The `AdvancedFaultDetector` runs continuously. On anomaly detection, `SelfHealin
 
 ---
 
-*See also: [docs/architecture.md](./docs/architecture.md) (narrative overview) | [BUILDING.md](./BUILDING.md) | [CHANGELOG.md](./CHANGELOG.md) | [ROADMAP.md](./ROADMAP.md)*- Modular metadata layers
+*See also: [README architecture](../README.md#architecture) (narrative overview) | [BUILDING.md](../BUILDING.md) | [CHANGELOG.md](../CHANGELOG.md) | [ROADMAP.md](../ROADMAP.md)*
+
+- Modular metadata layers
 - Built-in compliance & jurisdictional flags
 - Governance-linked ownership transfer
 - Interchain burn-and-mint models
@@ -243,10 +245,10 @@ Each module is versioned and replaceable:
 
 ## 📚 Related Documentation
 
-- [BLEEP VM & Execution Model](../bleep-vm.md)
-- [Governance & Self-Amendment](../governance.md)
-- [Tokenomics Overview](../tokenomics.md)
-- [Security Design](../security.md)
+- [BLEEP VM & Execution Model](../crates/bleep-vm/README.md)
+- [Governance & Self-Amendment](../crates/bleep-governance/README.md)
+- [Tokenomics Overview](05-economics-governance/tokenomics.md)
+- [Security Architecture](06-security/security-architecture.md)
 
 ---
 

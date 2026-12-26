@@ -110,7 +110,7 @@ The returned `tx_id` is the canonical payload hash used in the block and as the
 after the transaction is in the canonical finalized chain; pending or unknown
 transactions return `404`.
 
-Full request/response schemas: [RPC API Specification](../docs/specs/rpc_api_spec.md).
+See the [RPC API reference](../../docs/08-developers/api-reference.md) and the route definitions in `src/` for request/response schemas.
 
 ---
 

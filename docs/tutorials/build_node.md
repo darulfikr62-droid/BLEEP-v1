@@ -205,8 +205,8 @@ cargo test -p bleep-state
 
 - **Become a validator** — Follow the [Validator Guide](../VALIDATOR_GUIDE.md) to stake BLP and join consensus.
 - **Write a smart contract** — See [Write and Deploy a Smart Contract](write_contract.md).
-- **Explore the RPC** — See the full [RPC API Specification](../specs/rpc_api_spec.md).
-- **Understand state transitions** — Read the [State Transition Spec](../specs/state_transition.md).
+- **Explore the RPC** — See the [RPC API reference](../08-developers/api-reference.md).
+- **Understand state management** — Read the [state management overview](../02-protocol/state-management.md).
 
 ---
 
