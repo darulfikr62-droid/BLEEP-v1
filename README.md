@@ -10,8 +10,6 @@
 
 </div>
 
-> **Documentation status:** The BPDS documentation framework is in progress. See the [documentation index](docs/README.md), [capability status](docs/CAPABILITY_STATUS.md), and [investor overview](INVESTOR_OVERVIEW.md). Existing technical narratives require claim-by-claim review before investor use.
-
 ---
 
 ## What is BLEEP?
@@ -800,7 +798,7 @@ Every security-relevant event is written to a tamper-evident audit log backed by
 
 ## RPC Endpoints
 
-46 JSON-RPC endpoints on `0.0.0.0:8545`. See the [RPC API reference](docs/08-developers/api-reference.md) and the [RPC crate README](crates/bleep-rpc/README.md).
+46 JSON-RPC endpoints on `0.0.0.0:8545`. Full specification: [`docs/specs/rpc_api_spec.md`](docs/specs/rpc_api_spec.md).
 
 ```
 Core
