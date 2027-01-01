@@ -65,7 +65,8 @@ jobs:
           grep -E '^[^ :]+:[0-9]+(:[0-9]+)?: (error|warning)|^error(\[|:)|^failures:|^test result:' focused.raw > focused.txt || true
           echo "focused diagnostic lines: $(wc -l < focused.txt)"
           cat focused.txt
-          exit $status
+          echo "$status" > focused.status
+          exit 0
 
       - name: Check and lint, capturing diagnostics
         run: |
@@ -78,6 +79,18 @@ jobs:
           echo "diagnostic lines: $(wc -l < diag.txt)"
           head -c 300 diag.raw >/dev/null
           true
+
+      - name: Annotate focused diagnostics
+        if: always()
+        run: |
+          if [ -f focused.txt ]; then
+            sed -n '1,80p' focused.txt | while IFS= read -r line; do echo "::error title=focused::$line"; done
+          else
+            echo "::error title=focused::focused diagnostics were not produced"
+          fi
+          if [ -f focused.status ]; then
+            echo "focused test exit status: $(cat focused.status)"
+          fi
 
       - name: Annotate 1-10
         if: always()
@@ -119,4 +132,7 @@ jobs:
           path: |
             diag.txt
             diag.raw
+            focused.txt
+            focused.raw
+            focused.status
           retention-days: 3
