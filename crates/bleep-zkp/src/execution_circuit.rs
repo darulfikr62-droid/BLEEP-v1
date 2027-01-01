@@ -20,8 +20,8 @@ use winterfell::{
 
 use crate::execution::ExecutionStateCommitment;
 use crate::execution_model::{
-    word_limbs, ExecutionModelError, ExecutionModelResult, ExecutionOperation,
-    ExecutionOperationKind, EXECUTION_MAX_OPERATIONS,
+    operations_commitment, word_limbs, ExecutionModelError, ExecutionModelResult,
+    ExecutionOperation, ExecutionOperationKind, EXECUTION_MAX_OPERATIONS,
 };
 
 pub const EXECUTION_VALIDITY_STATEMENT_VERSION: u32 = 2;
@@ -103,9 +103,9 @@ impl ExecutionValidityPublicInputs {
                 max: EXECUTION_MAX_OPERATIONS,
             });
         }
-        if self.signature_count > self.transaction_count {
+        if self.signature_count != self.transaction_count {
             return Err(ExecutionModelError::InvalidState(
-                "signature count exceeds transaction count".into(),
+                "execution profile requires one signature per transaction".into(),
             ));
         }
         Ok(())
@@ -233,8 +233,29 @@ impl ExecutionCircuitInputs {
                 max: EXECUTION_MAX_OPERATIONS,
             });
         }
+        let mut previous_item = None;
         for operation in &self.operations {
+            if operation.kind == ExecutionOperationKind::Noop {
+                return Err(ExecutionModelError::InvalidOperation);
+            }
+            if operation.item_index >= self.statement.transaction_count {
+                return Err(ExecutionModelError::OperationItemMismatch {
+                    expected: self.statement.transaction_count.saturating_sub(1),
+                    actual: operation.item_index,
+                });
+            }
+            if previous_item.is_some_and(|previous| operation.item_index < previous) {
+                return Err(ExecutionModelError::InvalidState(
+                    "execution operations are not ordered by block item".into(),
+                ));
+            }
+            previous_item = Some(operation.item_index);
             operation.validate_shape()?;
+        }
+        if self.statement.execution_trace_commitment != operations_commitment(&self.operations) {
+            return Err(ExecutionModelError::InvalidState(
+                "execution trace commitment does not match the supplied operations".into(),
+            ));
         }
         Ok(())
     }
@@ -920,7 +941,7 @@ mod tests {
         let inputs = inputs();
         let mut wrong = inputs.clone();
         wrong.operations.pop();
-        assert!(ExecutionValidityProver::new(wrong, execution_proof_options()).is_ok());
+        assert!(ExecutionValidityProver::new(wrong, execution_proof_options()).is_err());
         let prover = ExecutionValidityProver::new(inputs.clone(), execution_proof_options()).unwrap();
         let proof = prover.prove().unwrap();
         let mut wrong = inputs;
