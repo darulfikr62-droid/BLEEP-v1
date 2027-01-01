@@ -57,17 +57,21 @@ jobs:
       - name: Check execution-validity focused tests
         run: |
           set +e
-          {
-            cargo test --locked -p bleep-zkp --lib execution
-            cargo test --locked -p bleep-core --lib execution
-          } > focused.raw 2>&1
-          status=$?
+          zkp_status=0
+          core_status=0
+          cargo test --locked -p bleep-zkp --lib execution -- --test-threads=1 --nocapture > focused.zkp.raw 2>&1 || zkp_status=$?
+          cargo test --locked -p bleep-core --lib execution -- --test-threads=1 --nocapture > focused.core.raw 2>&1 || core_status=$?
+          cat focused.zkp.raw focused.core.raw > focused.raw
           grep -E '^[^ :]+:[0-9]+(:[0-9]+)?: (error|warning)|^error(\[|:)|^failures:|^test result:' focused.raw > focused.txt || true
           echo "focused diagnostic lines: $(wc -l < focused.txt)"
           cat focused.txt
           echo '--- focused failure output ---'
-          sed -n '/^failures:$/,$p' focused.raw | head -240
-          echo "$status" > focused.status
+          cat focused.raw
+          if [ "$zkp_status" -ne 0 ]; then
+            echo "$zkp_status" > focused.status
+          else
+            echo "$core_status" > focused.status
+          fi
           exit 0
 
       - name: Check and lint, capturing diagnostics
@@ -85,17 +89,28 @@ jobs:
       - name: Annotate focused diagnostics
         if: always()
         run: |
-          if [ -f focused.txt ]; then
-            sed -n '1,80p' focused.txt | while IFS= read -r line; do echo "::error title=focused::$line"; done
-          else
-            echo "::error title=focused::focused diagnostics were not produced"
-          fi
-          if [ -f focused.raw ]; then
-            sed -n '/^failures:$/,$p' focused.raw | head -240 | while IFS= read -r line; do
-              escaped=$(printf '%s' "$line" | sed -e 's/%/%25/g' -e 's/\r//g')
-              echo "::error title=focused failure::$escaped"
-            done
-          fi
+          python3 - <<'PY'
+from pathlib import Path
+
+chunks = []
+for name in ("focused.zkp.raw", "focused.core.raw"):
+    path = Path(name)
+    if not path.exists():
+        continue
+    lines = path.read_text(errors="replace").splitlines()
+    for start in range(0, len(lines), 12):
+        message = "\n".join(lines[start:start + 12])
+        if message:
+            chunks.append((name, start // 12 + 1, message))
+
+# Keep the number of annotations below the check-run limit while preserving
+# complete test names, panic messages, assertions, and backtraces.
+for name, number, message in chunks[:40]:
+    escaped = message.replace("%", "%25").replace("\r", "").replace("\n", "%0A")
+    print(f"::error title=focused output {name} chunk {number}::{escaped}")
+if len(chunks) > 40:
+    print("::error title=focused output::additional output was omitted")
+PY
           if [ -f focused.status ]; then
             echo "focused test exit status: $(cat focused.status)"
           fi
@@ -142,6 +157,8 @@ jobs:
             diag.raw
             focused.txt
             focused.raw
+            focused.zkp.raw
+            focused.core.raw
             focused.status
           retention-days: 3
 
