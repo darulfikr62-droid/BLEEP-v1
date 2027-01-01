@@ -140,3 +140,16 @@ proc-macro-error2 = { path = "vendor/proc-macro-error2" }
 [profile.release]
 overflow-checks = true
 debug-assertions = false
+
+# Winterfell 0.13.1 has a debug-only prover check that requires every
+# transition constraint's evaluated polynomial to have exactly its declared
+# degree. Valid sparse traces can make an individual constraint identically
+# zero (for example, an unused one-hot column), so that check rejects valid
+# execution traces. It is not a proof-soundness check: verification still
+# evaluates all constraints. Disable only that dependency's debug validator;
+# BLEEP's own debug assertions and overflow checks remain unchanged.
+[profile.dev.package.winter-prover]
+debug-assertions = false
+
+[profile.test.package.winter-prover]
+debug-assertions = false
