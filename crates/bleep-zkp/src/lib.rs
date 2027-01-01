@@ -16,7 +16,24 @@ pub mod stark_proofs;
 pub mod batch_sig_prover;
 pub mod extended_air;
 pub mod execution;
+pub mod execution_model;
+pub mod execution_circuit;
+pub mod execution_api;
 
+pub use execution_api::{
+    ExecutionBlockContext, ExecutionProofGenerator, ExecutionProofVerifier,
+    ExecutionValidityEnvelope, ExecutionVerificationOutcome,
+};
+pub use execution_circuit::{
+    execution_proof_options, ExecutionCircuitInputs, ExecutionValidityAir,
+    ExecutionValidityProver, ExecutionValidityPublicInputs,
+    EXECUTION_VALIDITY_MAGIC, EXECUTION_VALIDITY_STATEMENT_VERSION,
+};
+pub use execution_model::{
+    ExecutionAccount, ExecutionDiff, ExecutionItem, ExecutionModelError, ExecutionOperation,
+    ExecutionOperationKind, ExecutionState, NativeAction, NativeExecution, NativeTransaction,
+    VmEngine, VmExecution,
+};
 pub use execution::{
     ExecutionError, ExecutionProofEnvelope, ExecutionPublicInputs, ExecutionStateCommitment,
     EXECUTION_MAX_TRANSACTIONS, EXECUTION_PROOF_MAGIC, EXECUTION_STATEMENT_VERSION,
