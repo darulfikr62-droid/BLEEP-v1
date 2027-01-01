@@ -1314,7 +1314,7 @@ mod tests {
             native.transaction.amount = 10_000;
         }
         assert!(state.apply_item(&item, 0).is_err());
-        assert_eq!(state, state());
+        assert_eq!(state, self::state());
 
         let mut diff = ExecutionDiff::default();
         diff.storage.insert(
