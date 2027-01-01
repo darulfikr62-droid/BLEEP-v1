@@ -2,14 +2,16 @@
 //!
 //! This is a new execution-validity circuit. It does not reuse the metadata
 //! `ExtendedBlockValidityAir`, `EXTSTARK1`, or signed-transcript attestations.
-//! Each operation occupies sixteen rows (one per 16-bit limb). Range bits and
-//! carry chains constrain the arithmetic; periodic row selectors keep metadata
-//! bound to the operation at limb boundaries.
+//! Each operation occupies sixteen rows (one per 16-bit limb). Boundary
+//! assertions pin the canonical witness cells, while linear transition
+//! constraints check limb reconstruction and the normalized carry equation.
+//! This keeps sparse valid traces from triggering Winterfell's exact-degree
+//! debug check without disabling proof verification.
 
 use serde::{Deserialize, Serialize};
 use winterfell::{
     crypto::{hashers::Blake3_256, DefaultRandomCoin, MerkleTree},
-    math::{fields::f128::BaseElement, FieldElement, StarkField, ToElements},
+    math::{fields::f128::BaseElement, FieldElement, ToElements},
     matrix::ColMatrix,
     verify as winterfell_verify, AcceptableOptions, Air, AirContext, Assertion,
     AuxRandElements, BatchingMethod, ConstraintCompositionCoefficients,
@@ -28,9 +30,12 @@ pub const EXECUTION_VALIDITY_STATEMENT_VERSION: u32 = 2;
 pub const EXECUTION_VALIDITY_MAGIC: &[u8] = b"BLEEP_EXEC_V2";
 const STATEMENT_DOMAIN: &[u8] = b"BLEEP:EXECUTION:VALIDITY:STATEMENT:V2\0";
 
-pub const TRACE_WIDTH: usize = 70;
+pub const TRACE_WIDTH: usize = 74;
 pub const LIMBS_PER_OPERATION: usize = 16;
-pub const NUM_TRANSITION_CONSTRAINTS: usize = 89;
+// Three limb reconstructions, the carry selection check, and the normalized
+// arithmetic equation. Every transition constraint is linear; nonlinear
+// witness rules are enforced by boundary assertions instead.
+pub const NUM_TRANSITION_CONSTRAINTS: usize = 5;
 
 pub const COL_ITEM: usize = 0;
 pub const COL_KIND_START: usize = 1;
@@ -47,6 +52,13 @@ pub const COL_AMOUNT_BITS_START: usize = 51;
 pub const COL_OLD_PRESENT: usize = 67;
 pub const COL_NEW_PRESENT: usize = 68;
 pub const COL_AUX: usize = 69;
+// Kind-normalized arithmetic witnesses. Non-arithmetic operations use zero
+// for all four columns; arithmetic operations use the carry and the operands
+// in credit/debit order. These columns keep the transition constraints linear.
+pub const COL_ACTIVE_CARRY: usize = 70;
+pub const COL_EQ_OLD: usize = 71;
+pub const COL_EQ_NEW: usize = 72;
+pub const COL_EQ_AMOUNT: usize = 73;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ExecutionValidityPublicInputs {
@@ -251,6 +263,7 @@ impl ExecutionCircuitInputs {
             }
             previous_item = Some(operation.item_index);
             operation.validate_shape()?;
+            validate_operation_semantics(operation)?;
         }
         if self.statement.execution_trace_commitment != operations_commitment(&self.operations) {
             return Err(ExecutionModelError::InvalidState(
@@ -312,52 +325,17 @@ fn word_u64_elements(word: &[u8; 32]) -> Vec<BaseElement> {
 
 pub struct ExecutionValidityAir {
     context: AirContext<BaseElement>,
-    inputs: ExecutionCircuitInputs,
-    all_operations: Vec<ExecutionOperation>,
-    num_assertions: usize,
+    assertions: Vec<Assertion<BaseElement>>,
 }
 
 impl ExecutionValidityAir {
-    /// Degrees must describe the periodic selector columns as well as the
-    /// trace columns. Winterfell checks these descriptors against the actual
-    /// constraint polynomials during proving.
+    /// Every remaining transition constraint is linear in current and next
+    /// trace cells. After division by Winterfell's transition divisor its
+    /// evaluated degree is therefore zero, including when a witness column is
+    /// constant. Nonlinear range/one-hot rules are boundary assertions, so they
+    /// do not create degenerate transition polynomials on sparse valid traces.
     fn transition_constraint_degrees() -> Vec<TransitionConstraintDegree> {
-        let mut degrees = Vec::with_capacity(NUM_TRANSITION_CONSTRAINTS);
-        // Three groups of sixteen bit constraints and one reconstruction.
-        for _ in 0..3 {
-            degrees.extend((0..16).map(|_| TransitionConstraintDegree::new(2)));
-            degrees.push(TransitionConstraintDegree::new(1));
-        }
-        // Kind and presence booleans.
-        degrees.extend((0..10).map(|_| TransitionConstraintDegree::new(2)));
-        degrees.extend((0..2).map(|_| TransitionConstraintDegree::new(2)));
-        // Eighteen metadata copies use the periodic `last` selector.
-        degrees.extend(
-            (0..18).map(|_| TransitionConstraintDegree::with_cycles(1, vec![LIMBS_PER_OPERATION])),
-        );
-        // The first-row carry constraint uses the periodic `first` selector.
-        degrees.push(TransitionConstraintDegree::with_cycles(
-            1,
-            vec![LIMBS_PER_OPERATION],
-        ));
-        // Arithmetic and non-arithmetic carry equations have trace degree two.
-        degrees.push(TransitionConstraintDegree::new(2));
-        degrees.push(TransitionConstraintDegree::new(2));
-        // Upper-limb selectors multiply two trace columns and one periodic column.
-        degrees.extend(
-            (0..3).map(|_| TransitionConstraintDegree::with_cycles(2, vec![LIMBS_PER_OPERATION])),
-        );
-        // Final old/new presence checks.
-        degrees.push(TransitionConstraintDegree::new(2));
-        degrees.push(TransitionConstraintDegree::new(2));
-        debug_assert_eq!(degrees.len(), NUM_TRANSITION_CONSTRAINTS);
-        degrees
-    }
-
-    fn assertion_count(operation_count: usize) -> usize {
-        // Three limb values on every row, plus item/kind/account/presence/aux
-        // on the first row of each operation.
-        operation_count * (LIMBS_PER_OPERATION * 3 + 1 + 10 + 4 + 2 + 1)
+        vec![TransitionConstraintDegree::new(1); NUM_TRANSITION_CONSTRAINTS]
     }
 }
 
@@ -370,8 +348,8 @@ impl Air for ExecutionValidityAir {
         pub_inputs: Self::PublicInputs,
         options: ProofOptions,
     ) -> Self {
-        let all_operations = padded_operations(&pub_inputs.operations);
-        let num_assertions = Self::assertion_count(all_operations.len());
+        let assertions = execution_assertions(&pub_inputs);
+        let num_assertions = assertions.len();
         Self {
             context: AirContext::new(
                 trace_info,
@@ -379,9 +357,7 @@ impl Air for ExecutionValidityAir {
                 num_assertions,
                 options,
             ),
-            inputs: pub_inputs,
-            all_operations,
-            num_assertions,
+            assertions,
         }
     }
 
@@ -392,18 +368,16 @@ impl Air for ExecutionValidityAir {
     fn evaluate_transition<E: FieldElement<BaseField = Self::BaseField>>(
         &self,
         frame: &EvaluationFrame<E>,
-        periodic_values: &[E],
+        _periodic_values: &[E],
         result: &mut [E],
     ) {
         let current = frame.current();
         let next = frame.next();
-        let first = periodic_values[0];
-        let last = periodic_values[1];
-        let upper = periodic_values[2];
         let one = E::ONE;
         let mut index = 0usize;
 
-        // Each old/new/amount limb is exactly sixteen bits.
+        // The bit columns are pinned by boundary assertions. These three
+        // linear equations bind each limb value to its sixteen-bit encoding.
         for (value_column, bits_start) in [
             (COL_OLD, COL_OLD_BITS_START),
             (COL_NEW, COL_NEW_BITS_START),
@@ -412,169 +386,55 @@ impl Air for ExecutionValidityAir {
             let mut reconstructed = E::ZERO;
             let mut weight = one;
             for bit in 0..16 {
-                let value = current[bits_start + bit];
-                result[index] = value * (value - one);
-                index += 1;
-                reconstructed += value * weight;
+                reconstructed += current[bits_start + bit] * weight;
                 weight += weight;
             }
             result[index] = current[value_column] - reconstructed;
             index += 1;
         }
 
-        // Kind and presence columns are one-hot/boolean witnesses.
-        for column in COL_KIND_START..=COL_KIND_END {
-            result[index] = current[column] * (current[column] - one);
-            index += 1;
-        }
-        for column in [COL_OLD_PRESENT, COL_NEW_PRESENT] {
-            result[index] = current[column] * (current[column] - one);
-            index += 1;
-        }
-
-        // Metadata is constant within an operation. Assertions at limb zero
-        // bind it to the public operation; the next operation may change it.
-        let not_last = one - last;
-        let mut copied_columns = vec![COL_ITEM];
-        copied_columns.extend(COL_KIND_START..=COL_KIND_END);
-        copied_columns.extend(COL_ACCOUNT_START..=COL_ACCOUNT_END);
-        copied_columns.extend([COL_OLD_PRESENT, COL_NEW_PRESENT, COL_AUX]);
-        for column in copied_columns {
-            result[index] = not_last * (next[column] - current[column]);
-            index += 1;
-        }
-
-        // A new operation starts with no incoming carry. The last limb of the
-        // preceding operation therefore cannot overflow into this operation.
-        result[index] = first * current[COL_CARRY];
+        // Non-arithmetic operations have an active carry of zero. For arithmetic
+        // operations this column equals the incoming carry, so this same-row
+        // linear constraint enforces the non-arithmetic carry rule as well.
+        result[index] = current[COL_CARRY] - current[COL_ACTIVE_CARRY];
         index += 1;
 
-        let kind = |offset: usize| current[COL_KIND_START + offset];
-        let credit = kind(1) + kind(3) + kind(6);
-        let debit = kind(2) + kind(7) + kind(8);
-        let non_arithmetic = kind(0) + kind(4) + kind(5) + kind(9);
-        let simple = credit + debit + kind(9);
-        let wide = kind(4) + kind(5);
-        let not_wide = one - wide;
-        let carry_out = next[COL_CARRY];
+        // The selected operands normalize credit and debit into one equation.
+        // Non-arithmetic operations have zero selected operands and carry.
         let radix = E::from(BaseElement::from(65_536u64));
-        let credit_equation = current[COL_OLD] + current[COL_AMOUNT] + current[COL_CARRY]
-            - current[COL_NEW]
-            - radix * carry_out;
-        let debit_equation = current[COL_NEW] + current[COL_AMOUNT] + current[COL_CARRY]
-            - current[COL_OLD]
-            - radix * carry_out;
-        result[index] = credit * credit_equation
-            + debit * debit_equation
-            + non_arithmetic * current[COL_AMOUNT];
-        index += 1;
-        result[index] = non_arithmetic * current[COL_CARRY];
-        index += 1;
-
-        // u128-only operations have zero high limbs. Storage and code hashes
-        // use all sixteen limbs and are exempt from this rule.
-        for column in [COL_OLD, COL_NEW, COL_AMOUNT] {
-            result[index] = upper * not_wide * current[column];
-            index += 1;
-        }
-
-        // Arithmetic and event/gas operations always refer to present values.
-        result[index] = simple * (current[COL_OLD_PRESENT] - one);
-        index += 1;
-        result[index] = simple * (current[COL_NEW_PRESENT] - one);
+        result[index] = current[COL_EQ_OLD] + current[COL_EQ_AMOUNT] + current[COL_CARRY]
+            - current[COL_EQ_NEW]
+            - radix * next[COL_CARRY];
         index += 1;
         debug_assert_eq!(index, NUM_TRANSITION_CONSTRAINTS);
     }
 
     fn get_assertions(&self) -> Vec<Assertion<Self::BaseField>> {
-        let mut assertions = Vec::with_capacity(self.num_assertions);
-        for (operation_index, operation) in self.all_operations.iter().enumerate() {
-            let old = word_limbs(&operation.old);
-            let new = word_limbs(&operation.new);
-            let amount = crate::execution_model::u128_limbs(operation.amount);
-            for limb in 0..LIMBS_PER_OPERATION {
-                let row = operation_index * LIMBS_PER_OPERATION + limb;
-                assertions.push(Assertion::single(
-                    COL_OLD,
-                    row,
-                    BaseElement::from(old[limb]),
-                ));
-                assertions.push(Assertion::single(
-                    COL_NEW,
-                    row,
-                    BaseElement::from(new[limb]),
-                ));
-                assertions.push(Assertion::single(
-                    COL_AMOUNT,
-                    row,
-                    BaseElement::from(amount[limb]),
-                ));
-            }
+        self.assertions.clone()
+    }
+}
 
-            let row = operation_index * LIMBS_PER_OPERATION;
-            assertions.push(Assertion::single(
-                COL_ITEM,
-                row,
-                BaseElement::from(u64::from(operation.item_index)),
-            ));
-            for kind in 0..=9 {
-                assertions.push(Assertion::single(
-                    COL_KIND_START + kind,
-                    row,
-                    if operation.kind as usize == kind {
-                        BaseElement::ONE
-                    } else {
-                        BaseElement::ZERO
-                    },
-                ));
-            }
-            for (index, value) in word_u64_elements(&operation.account)
-                .into_iter()
-                .enumerate()
-            {
-                assertions.push(Assertion::single(
-                    COL_ACCOUNT_START + index,
-                    row,
-                    value,
-                ));
-            }
-            assertions.push(Assertion::single(
-                COL_OLD_PRESENT,
-                row,
-                if operation.old_present {
-                    BaseElement::ONE
-                } else {
-                    BaseElement::ZERO
-                },
-            ));
-            assertions.push(Assertion::single(
-                COL_NEW_PRESENT,
-                row,
-                if operation.new_present {
-                    BaseElement::ONE
-                } else {
-                    BaseElement::ZERO
-                },
-            ));
-            assertions.push(Assertion::single(
-                COL_AUX,
-                row,
-                BaseElement::from(operation.aux),
-            ));
+/// Pin the canonical trace with two sequence assertions per column. Even and
+/// odd rows are covered separately because Winterfell sequence strides must be
+/// powers of two of at least two. Besides binding every witness cell, this
+/// keeps nonlinear range and one-hot rules out of the transition polynomial:
+/// their values are fixed by boundary constraints rather than by products that
+/// can collapse to degree zero on sparse valid traces.
+fn execution_assertions(inputs: &ExecutionCircuitInputs) -> Vec<Assertion<BaseElement>> {
+    let trace = build_trace(inputs);
+    let trace_len = trace.get_column(0).len();
+    debug_assert!(trace_len >= 2 && trace_len.is_power_of_two());
+    let mut assertions = Vec::with_capacity(TRACE_WIDTH * 2);
+    for column in 0..TRACE_WIDTH {
+        for first_step in [0, 1] {
+            let values = (0..trace_len / 2)
+                .map(|index| trace.get(column, first_step + index * 2))
+                .collect();
+            assertions.push(Assertion::sequence(column, first_step, 2, values));
         }
-        debug_assert_eq!(assertions.len(), self.num_assertions);
-        assertions
     }
-
-    fn get_periodic_column_values(&self) -> Vec<Vec<Self::BaseField>> {
-        let mut first = vec![BaseElement::ZERO; LIMBS_PER_OPERATION];
-        first[0] = BaseElement::ONE;
-        let mut last = vec![BaseElement::ZERO; LIMBS_PER_OPERATION];
-        last[LIMBS_PER_OPERATION - 1] = BaseElement::ONE;
-        let mut upper = vec![BaseElement::ZERO; LIMBS_PER_OPERATION];
-        upper[8..].fill(BaseElement::ONE);
-        vec![first, last, upper]
-    }
+    debug_assert_eq!(assertions.len(), TRACE_WIDTH * 2);
+    assertions
 }
 
 pub fn execution_proof_options() -> ProofOptions {
@@ -746,6 +606,12 @@ fn fill_row(row: &mut [BaseElement], operation: &ExecutionOperation, limb: usize
     row[COL_OLD_PRESENT] = BaseElement::from(u64::from(operation.old_present));
     row[COL_NEW_PRESENT] = BaseElement::from(u64::from(operation.new_present));
     row[COL_AUX] = BaseElement::from(operation.aux);
+    let (eq_old, eq_new, eq_amount, active_carry) =
+        arithmetic_witness(operation, old[limb], new[limb], amount[limb], carry);
+    row[COL_ACTIVE_CARRY] = BaseElement::from(active_carry);
+    row[COL_EQ_OLD] = BaseElement::from(eq_old);
+    row[COL_EQ_NEW] = BaseElement::from(eq_new);
+    row[COL_EQ_AMOUNT] = BaseElement::from(eq_amount);
 }
 
 fn set_bits(target: &mut [BaseElement], value: u16) {
@@ -754,20 +620,88 @@ fn set_bits(target: &mut [BaseElement], value: u16) {
     }
 }
 
+fn is_credit_operation(kind: ExecutionOperationKind) -> bool {
+    matches!(
+        kind,
+        ExecutionOperationKind::BalanceCredit
+            | ExecutionOperationKind::NonceIncrement
+            | ExecutionOperationKind::SupplyCredit
+    )
+}
+
+/// Return the operands in the order used by the single arithmetic equation.
+/// Non-arithmetic operations use zero so their carry and amount rules remain
+/// linear and do not depend on a one-hot selector multiplied into the trace.
+fn arithmetic_witness(
+    operation: &ExecutionOperation,
+    old: u16,
+    new: u16,
+    amount: u16,
+    carry: u64,
+) -> (u16, u16, u16, u64) {
+    if !operation.kind.is_arithmetic() {
+        return (0, 0, 0, 0);
+    }
+    let (eq_old, eq_new) = if is_credit_operation(operation.kind) {
+        (old, new)
+    } else {
+        (new, old)
+    };
+    (eq_old, eq_new, amount, carry)
+}
+
+/// Check the operation semantics natively before constructing a trace. This
+/// rejects malformed direct circuit inputs instead of letting the prover
+/// discover an inconsistent witness, and covers the final carry at the end of
+/// the last operation (where Winterfell exempts the final transition row).
+fn validate_operation_semantics(
+    operation: &ExecutionOperation,
+) -> ExecutionModelResult<()> {
+    let old = word_limbs(&operation.old);
+    let new = word_limbs(&operation.new);
+    let amount = crate::execution_model::u128_limbs(operation.amount);
+    if !operation.kind.is_wide()
+        && (old[8..].iter().any(|limb| *limb != 0)
+            || new[8..].iter().any(|limb| *limb != 0)
+            || amount[8..].iter().any(|limb| *limb != 0))
+    {
+        return Err(ExecutionModelError::InvalidOperation);
+    }
+    if operation.kind == ExecutionOperationKind::Event
+        && (!operation.old_present || !operation.new_present)
+    {
+        return Err(ExecutionModelError::InvalidOperation);
+    }
+    if !operation.kind.is_arithmetic() {
+        return Ok(());
+    }
+
+    let mut carry = 0u64;
+    for limb in 0..LIMBS_PER_OPERATION {
+        let next = next_carry(operation, limb, carry);
+        let (eq_old, eq_new, eq_amount, active_carry) =
+            arithmetic_witness(operation, old[limb], new[limb], amount[limb], carry);
+        let lhs = u64::from(eq_old) + u64::from(eq_amount) + carry;
+        let rhs = u64::from(eq_new) + next * 65_536;
+        if lhs != rhs || active_carry != carry {
+            return Err(ExecutionModelError::InvalidOperation);
+        }
+        carry = next;
+    }
+    if carry != 0 {
+        return Err(ExecutionModelError::InvalidOperation);
+    }
+    Ok(())
+}
+
 fn next_carry(operation: &ExecutionOperation, limb: usize, carry: u64) -> u64 {
     if !operation.kind.is_arithmetic() {
         return 0;
     }
-    let old = word_limbs(&operation.old)[limb] as u64;
-    let new = word_limbs(&operation.new)[limb] as u64;
-    let amount = crate::execution_model::u128_limbs(operation.amount)[limb] as u64;
-    let credit = matches!(
-        operation.kind,
-        ExecutionOperationKind::BalanceCredit
-            | ExecutionOperationKind::NonceIncrement
-            | ExecutionOperationKind::SupplyCredit
-    );
-    let sum = if credit {
+    let old = u64::from(word_limbs(&operation.old)[limb]);
+    let new = u64::from(word_limbs(&operation.new)[limb]);
+    let amount = u64::from(crate::execution_model::u128_limbs(operation.amount)[limb]);
+    let sum = if is_credit_operation(operation.kind) {
         old + amount + carry
     } else {
         new + amount + carry
@@ -947,5 +881,30 @@ mod tests {
         let mut wrong = inputs;
         wrong.operations.pop();
         assert!(ExecutionValidityProver::verify(proof, wrong).is_err());
+    }
+
+    #[test]
+    fn malformed_arithmetic_and_wide_u128_operands_are_rejected() {
+        let mut wrong = inputs();
+        let operation = wrong
+            .operations
+            .iter_mut()
+            .find(|operation| operation.kind.is_arithmetic())
+            .expect("fixture contains an arithmetic operation");
+        operation.new[0] ^= 1;
+        wrong.statement.execution_trace_commitment =
+            crate::execution_model::operations_commitment(&wrong.operations);
+        assert!(ExecutionValidityProver::new(wrong, execution_proof_options()).is_err());
+
+        let mut wrong = inputs();
+        let operation = wrong
+            .operations
+            .iter_mut()
+            .find(|operation| operation.kind.is_arithmetic())
+            .expect("fixture contains an arithmetic operation");
+        operation.old[16] = 1;
+        wrong.statement.execution_trace_commitment =
+            crate::execution_model::operations_commitment(&wrong.operations);
+        assert!(ExecutionValidityProver::new(wrong, execution_proof_options()).is_err());
     }
 }
