@@ -44,9 +44,9 @@ pub enum ExecutionModelError {
     LegacyFee,
     #[error("account arithmetic overflow")]
     Overflow,
-    #[error("insufficient balance for {0}")]
+    #[error("insufficient balance for {0:?}")]
     InsufficientBalance(AccountId),
-    #[error("nonce mismatch for account {account}: expected {expected}, got {actual}")]
+    #[error("nonce mismatch for account {account:?}: expected {expected}, got {actual}")]
     NonceMismatch {
         account: AccountId,
         expected: u64,
@@ -279,17 +279,18 @@ impl ExecutionState {
         diff.validate_shape()?;
         let mut next = self.clone();
 
-        for (account, update) in &diff.balances {
+        for (account, delta) in &diff.balances {
+            let delta = *delta;
             let current = next.accounts.get(account).cloned().unwrap_or_default();
-            let balance = if update.delta >= 0 {
+            let balance = if delta >= 0 {
                 current
                     .balance
-                    .checked_add(update.delta.unsigned_abs())
+                    .checked_add(delta.unsigned_abs())
                     .ok_or(ExecutionModelError::Overflow)?
             } else {
                 current
                     .balance
-                    .checked_sub(update.delta.unsigned_abs())
+                    .checked_sub(delta.unsigned_abs())
                     .ok_or(ExecutionModelError::InsufficientBalance(*account))?
             };
             next.accounts.insert(
@@ -395,12 +396,13 @@ impl ExecutionState {
         diff.validate_shape()?;
         self.validate()?;
         let mut operations = Vec::new();
-        for (account, update) in &diff.balances {
+        for (account, delta) in &diff.balances {
+            let delta = *delta;
             let old = self.accounts.get(account).map_or(0, |a| a.balance);
-            let new = if update.delta >= 0 {
-                old.checked_add(update.delta.unsigned_abs())
+            let new = if delta >= 0 {
+                old.checked_add(delta.unsigned_abs())
             } else {
-                old.checked_sub(update.delta.unsigned_abs())
+                old.checked_sub(delta.unsigned_abs())
             }
             .ok_or(ExecutionModelError::Overflow)?;
             operations.push(ExecutionOperation::balance(
@@ -408,8 +410,8 @@ impl ExecutionState {
                 *account,
                 old,
                 new,
-                update.delta.unsigned_abs(),
-                update.delta >= 0,
+                delta.unsigned_abs(),
+                delta >= 0,
             ));
         }
         for (account, update) in &diff.nonces {

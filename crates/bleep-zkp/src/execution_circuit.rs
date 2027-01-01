@@ -269,8 +269,8 @@ fn state_elements(state: &ExecutionStateCommitment) -> Vec<BaseElement> {
     out.extend(hash_elements(&state.account_root));
     out.extend(hash_elements(&state.code_root));
     out.extend(hash_elements(&state.storage_root));
-    out.push(BaseElement::from(state.issued_supply & u128::from(u64::MAX)));
-    out.push(BaseElement::from(state.issued_supply >> 64));
+    out.push(BaseElement::new(state.issued_supply & u128::from(u64::MAX)));
+    out.push(BaseElement::new(state.issued_supply >> 64));
     out
 }
 
@@ -596,7 +596,7 @@ impl Prover for ExecutionValidityProver {
     where
         E: FieldElement<BaseField = Self::BaseField>;
 
-    fn get_pub_inputs(&self, _trace: &Self::Trace) -> Self::Air::PublicInputs {
+    fn get_pub_inputs(&self, _trace: &Self::Trace) -> ExecutionCircuitInputs {
         self.inputs.clone()
     }
 

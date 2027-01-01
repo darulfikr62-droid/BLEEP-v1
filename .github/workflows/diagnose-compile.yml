@@ -136,3 +136,10 @@ jobs:
             focused.raw
             focused.status
           retention-days: 3
+
+      - name: Preserve focused test failure
+        if: always()
+        run: |
+          if [ -f focused.status ] && [ "$(cat focused.status)" != "0" ]; then
+            exit "$(cat focused.status)"
+          fi

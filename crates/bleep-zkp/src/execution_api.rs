@@ -257,9 +257,7 @@ impl ExecutionProofGenerator {
         };
         let prover = ExecutionValidityProver::new(circuit_inputs, execution_proof_options())?;
         let proof = prover.prove()?;
-        let stark_proof = proof
-            .to_bytes()
-            .map_err(|error| ExecutionProofError::InvalidStark(error.to_string()))?;
+        let stark_proof = proof.to_bytes();
         let payload = ExecutionProofPayload {
             before: before.clone(),
             items: items.to_vec(),
@@ -272,7 +270,7 @@ impl ExecutionProofGenerator {
             payload,
         };
         // Never return a proof that the new verifier cannot validate.
-        Self::verify(&envelope, context, before, true)?;
+        ExecutionProofVerifier::verify(&envelope, context, before, true)?;
         Ok(envelope)
     }
 }
@@ -334,9 +332,7 @@ impl ExecutionProofVerifier {
         }
         let proof = winterfell::Proof::from_bytes(&payload.stark_proof)
             .map_err(|error| ExecutionProofError::InvalidStark(error.to_string()))?;
-        let canonical_proof = proof
-            .to_bytes()
-            .map_err(|error| ExecutionProofError::InvalidStark(error.to_string()))?;
+        let canonical_proof = proof.to_bytes();
         if canonical_proof != payload.stark_proof {
             return Err(ExecutionProofError::InvalidStark(
                 "non-canonical or trailing STARK bytes".into(),
