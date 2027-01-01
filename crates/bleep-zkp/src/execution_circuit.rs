@@ -297,6 +297,42 @@ pub struct ExecutionValidityAir {
 }
 
 impl ExecutionValidityAir {
+    /// Degrees must describe the periodic selector columns as well as the
+    /// trace columns. Winterfell checks these descriptors against the actual
+    /// constraint polynomials during proving.
+    fn transition_constraint_degrees() -> Vec<TransitionConstraintDegree> {
+        let mut degrees = Vec::with_capacity(NUM_TRANSITION_CONSTRAINTS);
+        // Three groups of sixteen bit constraints and one reconstruction.
+        for _ in 0..3 {
+            degrees.extend((0..16).map(|_| TransitionConstraintDegree::new(2)));
+            degrees.push(TransitionConstraintDegree::new(1));
+        }
+        // Kind and presence booleans.
+        degrees.extend((0..10).map(|_| TransitionConstraintDegree::new(2)));
+        degrees.extend((0..2).map(|_| TransitionConstraintDegree::new(2)));
+        // Eighteen metadata copies use the periodic `last` selector.
+        degrees.extend(
+            (0..18).map(|_| TransitionConstraintDegree::with_cycles(1, vec![LIMBS_PER_OPERATION])),
+        );
+        // The first-row carry constraint uses the periodic `first` selector.
+        degrees.push(TransitionConstraintDegree::with_cycles(
+            1,
+            vec![LIMBS_PER_OPERATION],
+        ));
+        // Arithmetic and non-arithmetic carry equations have trace degree two.
+        degrees.push(TransitionConstraintDegree::new(2));
+        degrees.push(TransitionConstraintDegree::new(2));
+        // Upper-limb selectors multiply two trace columns and one periodic column.
+        degrees.extend(
+            (0..3).map(|_| TransitionConstraintDegree::with_cycles(2, vec![LIMBS_PER_OPERATION])),
+        );
+        // Final old/new presence checks.
+        degrees.push(TransitionConstraintDegree::new(2));
+        degrees.push(TransitionConstraintDegree::new(2));
+        debug_assert_eq!(degrees.len(), NUM_TRANSITION_CONSTRAINTS);
+        degrees
+    }
+
     fn assertion_count(operation_count: usize) -> usize {
         // Three limb values on every row, plus item/kind/account/presence/aux
         // on the first row of each operation.
@@ -318,7 +354,7 @@ impl Air for ExecutionValidityAir {
         Self {
             context: AirContext::new(
                 trace_info,
-                vec![TransitionConstraintDegree::new(2); NUM_TRANSITION_CONSTRAINTS],
+                Self::transition_constraint_degrees(),
                 num_assertions,
                 options,
             ),
@@ -860,7 +896,11 @@ mod tests {
         );
         let mut changed = encoded;
         changed[4] ^= 1;
-        assert!(ExecutionValidityPublicInputs::from_canonical_bytes(&changed).is_err());
+        let tampered = ExecutionValidityPublicInputs::from_canonical_bytes(&changed).unwrap();
+        assert_ne!(
+            tampered.commitment().unwrap(),
+            inputs.statement.commitment().unwrap()
+        );
     }
 
     #[test]

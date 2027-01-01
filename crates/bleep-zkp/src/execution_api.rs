@@ -330,14 +330,7 @@ impl ExecutionProofVerifier {
         {
             return Err(ExecutionProofError::StatementMismatch);
         }
-        let proof = winterfell::Proof::from_bytes(&payload.stark_proof)
-            .map_err(|error| ExecutionProofError::InvalidStark(error.to_string()))?;
-        let canonical_proof = proof.to_bytes();
-        if canonical_proof != payload.stark_proof {
-            return Err(ExecutionProofError::InvalidStark(
-                "non-canonical or trailing STARK bytes".into(),
-            ));
-        }
+        let proof = decode_stark_proof(&payload.stark_proof)?;
         let inputs = ExecutionCircuitInputs {
             statement: envelope.public_inputs.clone(),
             operations: operations.clone(),
@@ -408,9 +401,24 @@ fn decode_payload(bytes: &[u8]) -> ExecutionProofResult<ExecutionProofPayload> {
     if payload.stark_proof.is_empty() {
         return Err(ExecutionProofError::EmptyProof);
     }
+    // Envelope parsing is structural, not a substitute for proof verification.
+    // Reject truncated, trailing, and non-canonical STARK encodings here; a
+    // well-formed but invalid proof is rejected by ExecutionProofVerifier.
+    decode_stark_proof(&payload.stark_proof)?;
     payload.before.validate()?;
     payload.after.validate()?;
     Ok(payload)
+}
+
+fn decode_stark_proof(bytes: &[u8]) -> ExecutionProofResult<winterfell::Proof> {
+    let proof = winterfell::Proof::from_bytes(bytes)
+        .map_err(|error| ExecutionProofError::InvalidStark(error.to_string()))?;
+    if proof.to_bytes() != bytes {
+        return Err(ExecutionProofError::InvalidStark(
+            "non-canonical or trailing STARK bytes".into(),
+        ));
+    }
+    Ok(proof)
 }
 
 struct ApiCursor<'a> {
@@ -559,6 +567,12 @@ mod tests {
         let mut bytes = envelope.to_bytes().unwrap();
         let last = bytes.len() - 1;
         bytes[last] ^= 1;
-        assert!(ExecutionValidityEnvelope::from_bytes(&bytes).is_err());
+        let rejected = match ExecutionValidityEnvelope::from_bytes(&bytes) {
+            Ok(tampered) => {
+                ExecutionProofVerifier::verify(&tampered, &context, &state, true).is_err()
+            }
+            Err(_) => true,
+        };
+        assert!(rejected, "tampered proof must be rejected by parsing or verification");
     }
 }

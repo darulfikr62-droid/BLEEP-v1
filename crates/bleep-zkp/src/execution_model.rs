@@ -892,6 +892,14 @@ impl NativeExecution {
             return Err(ExecutionModelError::ZeroAmount);
         }
         let sender = ExecutionState::account_id(&tx.sender);
+        let current_nonce = state.accounts.get(&sender).map_or(0, |account| account.nonce);
+        if current_nonce != tx.nonce {
+            return Err(ExecutionModelError::NonceMismatch {
+                expected: current_nonce,
+                actual: tx.nonce,
+            });
+        }
+        let next_nonce = tx.nonce.checked_add(1).ok_or(ExecutionModelError::InvalidNonceIncrement)?;
         let receiver = if tx.action == NativeAction::ValidatorStake {
             self.stake_account
         } else {
@@ -906,10 +914,8 @@ impl NativeExecution {
         diff.nonces.insert(
             sender,
             NonceChange {
-                old_nonce: state.accounts.get(&sender).map_or(0, |a| a.nonce),
-                new_nonce: state.accounts.get(&sender).map_or(0, |a| a.nonce)
-                    .checked_add(1)
-                    .ok_or(ExecutionModelError::Overflow)?,
+                old_nonce: tx.nonce,
+                new_nonce: next_nonce,
             },
         );
         diff.gas_limit = 21_000;
@@ -1277,10 +1283,14 @@ mod tests {
         state.code.insert(contract, b"changed".to_vec());
         state.accounts.get_mut(&contract).unwrap().code_hash =
             Some(ExecutionState::code_hash(b"changed"));
-        let after = state.commitment().unwrap();
-        assert_ne!(before.account_root, after.account_root);
-        assert_ne!(before.code_root, after.code_root);
-        assert_ne!(before.storage_root, after.storage_root);
+        let after_code = state.commitment().unwrap();
+        assert_ne!(before.account_root, after_code.account_root);
+        assert_ne!(before.code_root, after_code.code_root);
+        assert_eq!(before.storage_root, after_code.storage_root);
+
+        state.storage.insert((contract, [1u8; 32]), [3u8; 32]);
+        let after_storage = state.commitment().unwrap();
+        assert_ne!(after_code.storage_root, after_storage.storage_root);
     }
 
     #[test]

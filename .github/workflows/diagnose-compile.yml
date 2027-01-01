@@ -59,8 +59,8 @@ jobs:
           set +e
           zkp_status=0
           core_status=0
-          cargo test --locked -p bleep-zkp --lib execution -- --test-threads=1 --nocapture > focused.zkp.raw 2>&1 || zkp_status=$?
-          cargo test --locked -p bleep-core --lib execution -- --test-threads=1 --nocapture > focused.core.raw 2>&1 || core_status=$?
+          cargo test --quiet --locked -p bleep-zkp --lib execution -- --test-threads=1 --nocapture > focused.zkp.raw 2>&1 || zkp_status=$?
+          cargo test --quiet --locked -p bleep-core --lib execution -- --test-threads=1 --nocapture > focused.core.raw 2>&1 || core_status=$?
           cat focused.zkp.raw focused.core.raw > focused.raw
           grep -E '^[^ :]+:[0-9]+(:[0-9]+)?: (error|warning)|^error(\[|:)|^failures:|^test result:' focused.raw > focused.txt || true
           echo "focused diagnostic lines: $(wc -l < focused.txt)"
@@ -91,6 +91,7 @@ jobs:
         run: |
           python3 - <<'PY'
           from pathlib import Path
+          import re
 
           chunks = []
           for name in ("focused.zkp.raw", "focused.core.raw"):
@@ -98,18 +99,28 @@ jobs:
               if not path.exists():
                   continue
               lines = path.read_text(errors="replace").splitlines()
+              start = next((i for i, line in enumerate(lines) if line.startswith("running ")), 0)
+              lines = lines[start:]
+              if len(lines) > 240:
+                  # Always retain the tail and every explicit test/failure marker;
+                  # Cargo's long dependency list is not useful as an annotation.
+                  markers = [
+                      line for line in lines
+                      if re.match(r"^(test |---- |thread |failures:|test result:|error|    [A-Za-z_].*::$)", line)
+                  ]
+                  lines = lines[-240:] + markers
               for start in range(0, len(lines), 12):
                   message = "\n".join(lines[start:start + 12])
                   if message:
                       chunks.append((name, start // 12 + 1, message))
 
-          # Keep the number of annotations below the check-run limit while preserving
-          # complete test names, panic messages, assertions, and backtraces.
-          for name, number, message in chunks[:40]:
+          # Keep annotations below the check-run limit while preserving test
+          # names, panic messages, assertions, and backtraces.
+          for name, number, message in chunks[-40:]:
               escaped = message.replace("%", "%25").replace("\r", "").replace("\n", "%0A")
               print(f"::error title=focused output {name} chunk {number}::{escaped}")
           if len(chunks) > 40:
-              print("::error title=focused output::additional output was omitted")
+              print("::error title=focused output::earlier output was omitted")
           PY
           if [ -f focused.status ]; then
             echo "focused test exit status: $(cat focused.status)"
