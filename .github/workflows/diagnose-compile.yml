@@ -90,6 +90,12 @@ jobs:
           else
             echo "::error title=focused::focused diagnostics were not produced"
           fi
+          if [ -f focused.raw ]; then
+            sed -n '/^failures:$/,$p' focused.raw | head -240 | while IFS= read -r line; do
+              escaped=$(printf '%s' "$line" | sed -e 's/%/%25/g' -e 's/\r//g')
+              echo "::error title=focused failure::$escaped"
+            done
+          fi
           if [ -f focused.status ]; then
             echo "focused test exit status: $(cat focused.status)"
           fi
