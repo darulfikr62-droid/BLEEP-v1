@@ -90,27 +90,27 @@ jobs:
         if: always()
         run: |
           python3 - <<'PY'
-from pathlib import Path
+          from pathlib import Path
 
-chunks = []
-for name in ("focused.zkp.raw", "focused.core.raw"):
-    path = Path(name)
-    if not path.exists():
-        continue
-    lines = path.read_text(errors="replace").splitlines()
-    for start in range(0, len(lines), 12):
-        message = "\n".join(lines[start:start + 12])
-        if message:
-            chunks.append((name, start // 12 + 1, message))
+          chunks = []
+          for name in ("focused.zkp.raw", "focused.core.raw"):
+              path = Path(name)
+              if not path.exists():
+                  continue
+              lines = path.read_text(errors="replace").splitlines()
+              for start in range(0, len(lines), 12):
+                  message = "\n".join(lines[start:start + 12])
+                  if message:
+                      chunks.append((name, start // 12 + 1, message))
 
-# Keep the number of annotations below the check-run limit while preserving
-# complete test names, panic messages, assertions, and backtraces.
-for name, number, message in chunks[:40]:
-    escaped = message.replace("%", "%25").replace("\r", "").replace("\n", "%0A")
-    print(f"::error title=focused output {name} chunk {number}::{escaped}")
-if len(chunks) > 40:
-    print("::error title=focused output::additional output was omitted")
-PY
+          # Keep the number of annotations below the check-run limit while preserving
+          # complete test names, panic messages, assertions, and backtraces.
+          for name, number, message in chunks[:40]:
+              escaped = message.replace("%", "%25").replace("\r", "").replace("\n", "%0A")
+              print(f"::error title=focused output {name} chunk {number}::{escaped}")
+          if len(chunks) > 40:
+              print("::error title=focused output::additional output was omitted")
+          PY
           if [ -f focused.status ]; then
             echo "focused test exit status: $(cat focused.status)"
           fi
