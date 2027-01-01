@@ -208,8 +208,11 @@ Each tranche is independently mergeable, CI-proven, and leaves the tree green.
 
 ### Tranche 5 — Zero knowledge
 
-- Either implement an execution-validity circuit for a restricted, explicitly enumerated instruction subset, or formalise the current claim as "metadata proof" everywhere (docs and RPC already say so; the register, README and marketing must match).
-- Recommendation: ship the restricted circuit for transfers only (balance conservation + non-negativity + signature commitment), which is provable with the existing 48-column AIR framework and honestly describable.
+- **Selected scope (2026-12-27):** implement a full execution-validity proof architecture covering canonical native transactions, VM/intent execution, and block-level aggregation. The earlier transfers-only recommendation is superseded.
+- Use a protocol-versioned execution-state commitment covering balances, nonces, code, and storage, with legacy roots and proof envelopes retained for historical blocks.
+- Use Winterfell STARK behind a new versioned execution-validity API. The existing bounded metadata proof remains compatibility code, not the execution circuit.
+- The implementation is phased through canonical encoding and state integration, native/block constraints, VM trace composition, node integration, and independent review. No execution-validity capability is claimed until those gates are complete.
+- Design: `docs/specs/execution_validity_zkp.md`.
 
 ### Tranche 6 — Process and documentation
 
@@ -243,7 +246,7 @@ Each tranche is independently mergeable, CI-proven, and leaves the tree green.
 ## 5. Decisions required
 
 1. **Dependency policy.** Tranche 4 needs `pkcs11`, which is *not* in `Cargo.lock`. Tranche 3 uses the existing `sha2` and post-quantum stack; `ed25519-dalek` is explicitly rejected for this tranche rather than added as a supply-chain decision.
-2. **ZK scope.** Restricted execution-validity circuit (recommended) versus formally narrowing every public claim.
+2. **ZK scope (decided 2026-12-27).** Full native + VM + block execution-validity architecture with a versioned execution-state commitment and Winterfell STARK; the restricted-transfer recommendation is superseded. Implementation remains subject to the phases and release gates in `docs/specs/execution_validity_zkp.md`.
 3. **Custody target.** Software keystore only, PKCS#11 (HSM), or both behind one trait.
 4. **Chain priority** for tranche 3: Bitcoin SPV first (existing `sha2`, no new dependency). Cosmos/Solana remain deferred and unsupported; their former Ed25519 path is not pursued.
 5. **Testnet timing**, because tranche 7 gates every "usable network" claim.

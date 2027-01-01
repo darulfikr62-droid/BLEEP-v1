@@ -33,6 +33,7 @@ bleep-core
 ├── invariant_enforcement  — Runtime invariant assertion engine
 ├── decision_attestation   — Attested on-chain decisions (signed outcomes)
 ├── decision_verification  — Verification of attested decisions
+├── execution              — Canonical native witness encoding for execution proofs (not live validation)
 └── tests                  — Unit test suite
 ```
 

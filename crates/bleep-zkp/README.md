@@ -4,6 +4,10 @@
 
 `bleep-zkp` provides Winterfell STARK machinery. The active extended block AIR proves bounded metadata relationships; it does not prove transaction signatures, Merkle-root derivation, or state-transition execution. Conventional validation must continue to check those properties.
 
+### Execution-validity foundation
+
+The `execution` module defines the versioned execution-state commitment, canonical public-input encoding, and strict proof-envelope framing for the planned full native + VM + block execution circuit. It does **not** yet generate or verify execution STARKs and is not used by live block validation. See `docs/specs/execution_validity_zkp.md` for the implementation phases and security boundaries.
+
 ---
 
 ## License

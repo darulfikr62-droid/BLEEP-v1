@@ -15,7 +15,13 @@ pub mod stark_proofs;
 
 pub mod batch_sig_prover;
 pub mod extended_air;
+pub mod execution;
 
+pub use execution::{
+    ExecutionError, ExecutionProofEnvelope, ExecutionPublicInputs, ExecutionStateCommitment,
+    EXECUTION_MAX_TRANSACTIONS, EXECUTION_PROOF_MAGIC, EXECUTION_STATEMENT_VERSION,
+    EXECUTION_STATE_COMMITMENT_VERSION,
+};
 pub use batch_sig_prover::{
     compute_commitment_parallel, BatchProveResult, BatchProverError, ParallelBatchSigProver,
 };

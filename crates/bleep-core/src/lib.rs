@@ -25,6 +25,9 @@ pub mod protocol_invariants;
 pub mod decision_attestation;
 pub mod decision_verification;
 
+// === Execution-proof canonical encoding ===
+pub mod execution;
+
 // === Cleanup PR-2: previously-orphaned modules (integrated) ===
 // These files existed in-tree but were not declared by any module tree.
 // PR-2 wires them in; each compiles cleanly with existing dependencies and
