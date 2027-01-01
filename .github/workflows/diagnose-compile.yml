@@ -54,6 +54,11 @@ jobs:
             ${{ runner.os }}-diagnose-
             ${{ runner.os }}-
 
+      - name: Check execution-validity focused tests
+        run: |
+          cargo test --locked -p bleep-zkp --lib execution
+          cargo test --locked -p bleep-core --lib execution
+
       - name: Check and lint, capturing diagnostics
         run: |
           set +e
