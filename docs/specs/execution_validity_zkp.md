@@ -8,7 +8,7 @@ owner: unassigned
 reviewers: []
 created: 2026-12-27
 last_updated: 2026-12-27
-implementation_status: Phase A in progress
+implementation_status: Phases A–B in progress
 ---
 
 # BLEEP Execution-Validity ZKP Architecture
@@ -37,14 +37,26 @@ tests, benchmarks, and review gates below are complete.
 
 - Phase A foundation added in `crates/bleep-zkp/src/execution.rs`: versioned
   execution-state commitment, canonical public-input encoding, strict envelope
-  framing, and malformed-input tests.
+  framing, and malformed-input tests. `execution_model.rs` covers balances,
+  nonces, code, storage, and sequential diffs; `execution_api.rs` retains the
+  versioned proof envelope and conventional-authentication boundary.
+- A synthetic Winterfell arithmetic execution circuit and real proof/tamper
+  tests exist in `execution_circuit.rs`. This is not evidence of live native,
+  VM, or block execution validity, and it does not by itself resolve the
+  historical Winterfell degree-descriptor issue. Proof verification remains
+  enabled; dependency debug-assertion overrides are not an acceptance gate.
 - Native witness encoding added in `crates/bleep-core/src/execution.rs`:
   domain-separated transaction encoding, lossless block/ledger equivalence,
-  and execution-transaction commitments.
+  and execution-transaction commitments. `execution_adapter.rs` adds fail-closed
+  native transfer/state-snapshot adapters and differential/negative tests;
+  validator-stake and incomplete code state are rejected rather than relabelled.
+- `bleep-vm/src/execution_encoding.rs` adds a separate versioned deterministic
+  intent encoding with explicit proof context and sorted hints. It does not
+  change legacy intent signatures or connect a live VM result to a proof.
 - The new types are not connected to block production or `Block::verify_zkp()`.
-  They do not yet generate or verify an execution STARK.
-- Native/VM trace constraints, state-diff integration, and block aggregation
-  remain implementation work under Phases B–D.
+  Full native/VM semantics, live state-diff integration, block aggregation,
+  composition, benchmarks, and node/protocol-version gates remain implementation
+  work under Phases B–E.
 
 ## Why the current proof cannot be reused as the execution circuit
 
