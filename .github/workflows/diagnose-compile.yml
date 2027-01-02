@@ -60,10 +60,12 @@ jobs:
           zkp_status=0
           core_status=0
           state_status=0
+          vm_status=0
           cargo test --quiet --locked -p bleep-zkp --lib execution -- --test-threads=1 --nocapture > focused.zkp.raw 2>&1 || zkp_status=$?
           cargo test --quiet --locked -p bleep-core --lib execution -- --test-threads=1 --nocapture > focused.core.raw 2>&1 || core_status=$?
           cargo test --quiet --locked -p bleep-state --lib export_accounts -- --test-threads=1 --nocapture > focused.state.raw 2>&1 || state_status=$?
-          cat focused.zkp.raw focused.core.raw focused.state.raw > focused.raw
+          cargo test --quiet --locked -p bleep-vm --lib execution_encoding -- --test-threads=1 --nocapture > focused.vm.raw 2>&1 || vm_status=$?
+          cat focused.zkp.raw focused.core.raw focused.state.raw focused.vm.raw > focused.raw
           grep -E '^[^ :]+:[0-9]+(:[0-9]+)?: (error|warning)|^error(\[|:)|^failures:|^test result:' focused.raw > focused.txt || true
           echo "focused diagnostic lines: $(wc -l < focused.txt)"
           cat focused.txt
@@ -73,8 +75,10 @@ jobs:
             echo "$zkp_status" > focused.status
           elif [ "$core_status" -ne 0 ]; then
             echo "$core_status" > focused.status
-          else
+          elif [ "$state_status" -ne 0 ]; then
             echo "$state_status" > focused.status
+          else
+            echo "$vm_status" > focused.status
           fi
           exit 0
 
@@ -98,7 +102,7 @@ jobs:
           import re
 
           chunks = []
-          for name in ("focused.zkp.raw", "focused.core.raw", "focused.state.raw"):
+          for name in ("focused.zkp.raw", "focused.core.raw", "focused.state.raw", "focused.vm.raw"):
               path = Path(name)
               if not path.exists():
                   continue
@@ -175,6 +179,7 @@ jobs:
             focused.zkp.raw
             focused.core.raw
             focused.state.raw
+            focused.vm.raw
             focused.status
           retention-days: 3
 

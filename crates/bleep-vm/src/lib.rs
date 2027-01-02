@@ -49,8 +49,14 @@
 //! ```
 
 pub mod error;
+pub mod execution_encoding;
 pub mod intent;
 pub mod types;
+
+pub use execution_encoding::{
+    ExecutionIntentContext, ExecutionIntentEncodingError, ExecutionIntentEncodingResult,
+    EXECUTION_INTENT_DOMAIN, EXECUTION_INTENT_ENCODING_VERSION, EXECUTION_INTENT_MAX_BYTES,
+};
 
 pub mod router {
     pub mod vm_router;
