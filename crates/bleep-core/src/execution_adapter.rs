@@ -1,23 +1,24 @@
 //! Adapters between the authoritative core/state types and execution-proof
 //! witnesses.
 //!
-//! These adapters deliberately support only the native transfer semantics that
-//! `StateManager` actually implements. Validator stake, issuance, burn, and VM
-//! intents need their own ledger/authorization adapters; they must not be
-//! relabelled as transfers to make a proof fit.
+//! Receiver-based native transactions use the same transfer/stake semantics as
+//! `StateManager`. Issuance and burn are not inferred from an ambiguous receiver:
+//! callers must select the action explicitly and provide the same ledger policy
+//! used by admission. VM intents have a separate diff adapter.
 
 use std::collections::BTreeMap;
 
 use bleep_state::state_manager::{AccountState, StateManager};
 use bleep_zkp::execution_model::{
-    ExecutionAccount, ExecutionItem, ExecutionModelError, ExecutionState, NativeAction,
+    AccountId, ExecutionAccount, ExecutionItem, ExecutionModelError, ExecutionState, NativeAction,
     NativeExecution, NativeTransaction, EXECUTION_MAX_OPERATIONS,
 };
 use thiserror::Error;
 
 use crate::execution::{canonical_execution_transaction, ExecutionEncodingError};
 use crate::transaction::{
-    parse_validator_stake_receiver, transaction_execution_receiver, ZKTransaction,
+    parse_validator_stake_receiver, transaction_execution_receiver, validator_bond_account,
+    ZKTransaction,
 };
 
 /// The fee recipient used by `StateManager::apply_transfer_with_fee`.
@@ -35,31 +36,68 @@ pub enum ExecutionAdapterError {
     UnsupportedCodeState(String),
     #[error("native transfer signature is missing")]
     MissingSignature,
-    #[error("validator-stake transactions require a dedicated execution adapter")]
-    UnsupportedValidatorStake,
+    #[error("native action does not match the transaction receiver")]
+    ActionReceiverMismatch,
+    #[error("validator-stake account does not match the canonical bond account")]
+    InvalidStakeAccount,
     #[error("invalid native transfer receiver: {0}")]
     InvalidReceiver(String),
 }
 
 pub type ExecutionAdapterResult<T> = Result<T, ExecutionAdapterError>;
 
-/// Convert one core ledger transaction into the canonical native transfer
-/// witness. The fee treasury is derived from the same address as the authoritative
-/// state manager rather than supplied independently by a prover.
+/// Convert one core ledger transaction into its canonical native witness.
+/// Ordinary transfers and validator-stake receivers are inferred from the same
+/// receiver parser used by block admission. Issuance and burn deliberately use
+/// [`adapt_native_action`] instead of being guessed from a receiver string.
 ///
-/// Signature presence is checked here; signature validity remains a separate
-/// conventional authentication step in `ExecutionProofGenerator`/`Verifier`.
+/// The fee treasury and validator-bond account are derived from canonical
+/// addresses, never supplied independently by a prover. Signature presence is
+/// checked here; signature validity remains a separate conventional
+/// authentication step in `ExecutionProofGenerator`/`Verifier`.
 pub fn adapt_native_transfer(
     transaction: &ZKTransaction,
 ) -> ExecutionAdapterResult<ExecutionItem> {
     if transaction.signature.is_empty() {
         return Err(ExecutionAdapterError::MissingSignature);
     }
-    match parse_validator_stake_receiver(&transaction.receiver) {
-        Ok(Some(_)) => return Err(ExecutionAdapterError::UnsupportedValidatorStake),
-        Ok(None) => {}
-        Err(error) => return Err(ExecutionAdapterError::InvalidReceiver(error)),
+    let stake_action = parse_validator_stake_receiver(&transaction.receiver)
+        .map_err(ExecutionAdapterError::InvalidReceiver)?;
+    let (action, stake_account) = match stake_action {
+        Some(action) => {
+            let receiver = validator_bond_account(&action.label, transaction.timestamp);
+            (
+                NativeAction::ValidatorStake,
+                ExecutionState::account_id(&receiver),
+            )
+        }
+        None => (NativeAction::Transfer, [0u8; 32]),
+    };
+    adapt_native_action_with_checked_receiver(transaction, action, stake_account)
+}
+
+/// Adapt a native action explicitly. This is required for issuance and burn,
+/// whose semantics cannot be inferred safely from a transfer receiver. The
+/// supplied stake account is checked against the canonical bond account for
+/// validator-stake actions and must be zero for all other actions.
+pub fn adapt_native_action(
+    transaction: &ZKTransaction,
+    action: NativeAction,
+    stake_account: AccountId,
+) -> ExecutionAdapterResult<ExecutionItem> {
+    if transaction.signature.is_empty() {
+        return Err(ExecutionAdapterError::MissingSignature);
     }
+    adapt_native_action_with_checked_receiver(transaction, action, stake_account)
+}
+
+fn adapt_native_action_with_checked_receiver(
+    transaction: &ZKTransaction,
+    action: NativeAction,
+    stake_account: AccountId,
+) -> ExecutionAdapterResult<ExecutionItem> {
+    let stake_action = parse_validator_stake_receiver(&transaction.receiver)
+        .map_err(ExecutionAdapterError::InvalidReceiver)?;
     // Use the same receiver rules as block admission. In particular, a
     // self-transfer is not silently converted into a no-op balance update.
     let execution_receiver = transaction_execution_receiver(
@@ -68,11 +106,38 @@ pub fn adapt_native_transfer(
         transaction.timestamp,
     )
     .map_err(ExecutionAdapterError::InvalidReceiver)?;
-    if execution_receiver != transaction.receiver {
-        return Err(ExecutionAdapterError::InvalidReceiver(
-            "execution receiver differs from the canonical transfer receiver".into(),
-        ));
+
+    match action {
+        NativeAction::Transfer => {
+            if stake_action.is_some() || execution_receiver != transaction.receiver {
+                return Err(ExecutionAdapterError::ActionReceiverMismatch);
+            }
+            if stake_account != [0u8; 32] {
+                return Err(ExecutionAdapterError::InvalidStakeAccount);
+            }
+        }
+        NativeAction::ValidatorStake => {
+            let Some(stake) = stake_action else {
+                return Err(ExecutionAdapterError::ActionReceiverMismatch);
+            };
+            let expected_receiver = validator_bond_account(&stake.label, transaction.timestamp);
+            if execution_receiver != expected_receiver {
+                return Err(ExecutionAdapterError::ActionReceiverMismatch);
+            }
+            if stake_account != ExecutionState::account_id(&expected_receiver) {
+                return Err(ExecutionAdapterError::InvalidStakeAccount);
+            }
+        }
+        NativeAction::Issuance | NativeAction::Burn => {
+            if stake_action.is_some() || execution_receiver != transaction.receiver {
+                return Err(ExecutionAdapterError::ActionReceiverMismatch);
+            }
+            if stake_account != [0u8; 32] {
+                return Err(ExecutionAdapterError::InvalidStakeAccount);
+            }
+        }
     }
+
     let native = NativeTransaction {
         version: transaction.version,
         chain_id: transaction.chain_id.clone(),
@@ -83,7 +148,7 @@ pub fn adapt_native_transfer(
         timestamp: transaction.timestamp,
         nonce: transaction.nonce,
         signature: transaction.signature.clone(),
-        action: NativeAction::Transfer,
+        action,
     };
     native.validate_shape()?;
     // This also enforces the signed-payload money range and canonical size
@@ -92,13 +157,13 @@ pub fn adapt_native_transfer(
     Ok(ExecutionItem::Native(NativeExecution {
         transaction: native,
         fee_treasury: ExecutionState::account_id(CORE_FEE_TREASURY_ADDRESS),
-        // `NativeExecution` carries a stake account for other action variants.
-        // It is unused for Transfer; zero is not an authorization input here.
-        stake_account: [0u8; 32],
+        stake_account,
     }))
 }
 
-/// Adapt an ordered core transaction list without changing its order.
+/// Adapt an ordered core transaction list without changing its order. The
+/// receiver-based adapter covers transfers and validator stakes; explicit
+/// issuance/burn actions must be adapted individually with [`adapt_native_action`].
 pub fn adapt_native_transfers(
     transactions: &[ZKTransaction],
 ) -> ExecutionAdapterResult<Vec<ExecutionItem>> {
@@ -213,6 +278,33 @@ mod tests {
     }
 
     #[test]
+    fn validator_stake_adapter_matches_state_manager() {
+        let mut manager = StateManager::new();
+        manager.mint("alice", 600).expect("fund alice");
+        let before = execution_state_from_manager(&manager).expect("execution snapshot");
+        let mut transaction = transaction(0);
+        transaction.receiver = bleep_crypto::tx_signer::validator_stake_receiver(
+            "validator",
+            &vec![1u8; 1568],
+            &[2u8; 32],
+        );
+        let bond = validator_bond_account("validator", transaction.timestamp);
+        let item = adapt_native_transfer(&transaction).expect("adapt validator stake");
+        let (after, _, _) = before.apply_block(&[item]).expect("apply stake");
+
+        assert!(manager.apply_transfer_with_fee(
+            "alice",
+            &bond,
+            transaction.amount,
+            transaction.fee,
+            transaction.nonce,
+            transaction.timestamp,
+        ));
+        let expected = execution_state_from_manager(&manager).expect("post-state snapshot");
+        assert_eq!(after, expected);
+    }
+
+    #[test]
     fn adapter_rejects_missing_signatures_and_incomplete_code_state() {
         let mut transaction = transaction(0);
         transaction.signature.clear();
@@ -237,7 +329,7 @@ mod tests {
     }
 
     #[test]
-    fn adapter_rejects_non_transfer_receivers() {
+    fn adapter_checks_receivers_and_explicit_native_actions() {
         let mut self_transfer = transaction(0);
         self_transfer.receiver = self_transfer.sender.clone();
         assert!(matches!(
@@ -258,9 +350,33 @@ mod tests {
             &vec![1u8; 1568],
             &[2u8; 32],
         );
+        let bond = validator_bond_account("validator", stake.timestamp);
+        let expected_stake_account = ExecutionState::account_id(&bond);
+        let item = adapt_native_transfer(&stake).expect("adapt validator stake");
+        let ExecutionItem::Native(native) = item else {
+            panic!("stake must remain a native execution item");
+        };
+        assert_eq!(native.transaction.action, NativeAction::ValidatorStake);
+        assert_eq!(native.stake_account, expected_stake_account);
         assert!(matches!(
-            adapt_native_transfer(&stake),
-            Err(ExecutionAdapterError::UnsupportedValidatorStake)
+            adapt_native_action(&stake, NativeAction::Transfer, [0u8; 32]),
+            Err(ExecutionAdapterError::ActionReceiverMismatch)
+        ));
+        assert!(matches!(
+            adapt_native_action(&stake, NativeAction::ValidatorStake, [9u8; 32]),
+            Err(ExecutionAdapterError::InvalidStakeAccount)
+        ));
+
+        let ordinary = transaction(0);
+        assert!(matches!(
+            adapt_native_action(&ordinary, NativeAction::Issuance, [0u8; 32]),
+            Ok(ExecutionItem::Native(NativeExecution { transaction, .. }))
+                if transaction.action == NativeAction::Issuance
+        ));
+        assert!(matches!(
+            adapt_native_action(&ordinary, NativeAction::Burn, [0u8; 32]),
+            Ok(ExecutionItem::Native(NativeExecution { transaction, .. }))
+                if transaction.action == NativeAction::Burn
         ));
     }
 

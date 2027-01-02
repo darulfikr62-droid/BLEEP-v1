@@ -11,9 +11,12 @@
 //! normalized and checked by the caller before this function is called.
 
 use bleep_vm::execution::state_transition::StateDiff;
+use bleep_vm::execution_encoding::ExecutionIntentContext;
+use bleep_vm::intent::{Intent, IntentKind, TargetVm};
+use bleep_vm::types::ChainId;
 use bleep_zkp::execution_model::{
-    AccountId, CodeChange, ExecutionDiff, ExecutionEvent, ExecutionModelError, ExecutionState,
-    NonceChange, StorageChange, Word,
+    AccountId, CanonicalIntent, CodeChange, ExecutionDiff, ExecutionEvent, ExecutionItem,
+    ExecutionModelError, ExecutionState, NonceChange, StorageChange, VmEngine, VmExecution, Word,
 };
 use sha2::{Digest, Sha256};
 use thiserror::Error;
@@ -41,6 +44,18 @@ pub enum VmExecutionAdapterError {
     DuplicateCodeUpdate(AccountId),
     #[error("VM arithmetic overflow")]
     ArithmeticOverflow,
+    #[error("VM intent has no committed nonzero identifier and submission time")]
+    InvalidIntentContext,
+    #[error("VM intent authentication bytes are missing")]
+    MissingIntentSignature,
+    #[error("VM intent gas limit {intent} does not match execution limit {execution}")]
+    GasLimitMismatch { intent: u64, execution: u64 },
+    #[error("VM intent kind and engine are incompatible")]
+    EngineMismatch,
+    #[error("VM chain ID is not supported by the execution proof profile: {0}")]
+    UnsupportedChainId(String),
+    #[error("VM intent is not supported by the execution proof profile")]
+    UnsupportedIntent,
     #[error("VM execution model error: {0}")]
     Model(#[from] ExecutionModelError),
 }
@@ -186,11 +201,188 @@ pub fn execution_diff_from_vm(
     Ok(converted)
 }
 
+/// Convert a live VM intent into the deterministic proof representation.
+///
+/// The random UUID and host timestamp on `Intent` are intentionally not used as
+/// proof identifiers. The caller supplies the committed context instead. The
+/// legacy intent signature bytes are preserved; their cryptographic verification
+/// remains a conventional authentication step.
+pub fn canonical_intent_from_intent(
+    intent: &Intent,
+    context: ExecutionIntentContext,
+    engine: VmEngine,
+) -> VmExecutionAdapterResult<CanonicalIntent> {
+    if context.id == [0u8; 32] || context.submitted_at == 0 {
+        return Err(VmExecutionAdapterError::InvalidIntentContext);
+    }
+    let source_chain = source_chain_tag(&intent.source_chain)?;
+    let target_vm = target_vm_tag(&intent.target_vm())?;
+    let expected_engine = match intent.target_vm() {
+        TargetVm::Wasm => VmEngine::Wasm,
+        TargetVm::Evm => VmEngine::Evm,
+        TargetVm::Zk => VmEngine::Zk,
+        // Auto must be resolved by the router before proof witness export;
+        // accepting it here would leave engine selection ambiguous.
+        TargetVm::Auto => return Err(VmExecutionAdapterError::EngineMismatch),
+        _ => return Err(VmExecutionAdapterError::EngineMismatch),
+    };
+    if engine != expected_engine {
+        return Err(VmExecutionAdapterError::EngineMismatch);
+    }
+
+    let mut canonical = CanonicalIntent {
+        id: context.id,
+        signer: intent.signer,
+        signer_pubkey: intent.signer_pubkey.clone(),
+        signature: intent.signature.clone(),
+        nonce: intent.nonce,
+        submitted_at: context.submitted_at,
+        source_chain,
+        priority: intent.priority,
+        target_vm,
+        gas_limit: intent.gas_limit(),
+        ..CanonicalIntent::default()
+    };
+    match &intent.kind {
+        IntentKind::Transfer(transfer) => {
+            canonical.kind = 0;
+            canonical.value = transfer.amount;
+            canonical.memo = transfer.memo.clone();
+        }
+        IntentKind::ContractCall(call) => {
+            canonical.kind = 1;
+            canonical.contract = call.contract;
+            canonical.calldata = call.calldata.clone();
+            canonical.gas_limit = call.gas_limit;
+            canonical.value = call.value;
+            canonical.hints = call
+                .hints
+                .iter()
+                .map(|(key, value)| (key.clone(), value.clone()))
+                .collect();
+        }
+        IntentKind::Deploy(deploy) => {
+            canonical.kind = 2;
+            canonical.bytecode = deploy.bytecode.clone();
+            canonical.init_args = deploy.init_args.clone();
+            canonical.gas_limit = deploy.gas_limit;
+            canonical.salt = deploy.salt;
+            canonical.abi = deploy.abi.clone();
+        }
+        IntentKind::CrossChain(_) | IntentKind::ZkVerify(_) => {
+            return Err(VmExecutionAdapterError::UnsupportedIntent);
+        }
+    }
+    Ok(canonical)
+}
+
+fn source_chain_tag(chain_id: &ChainId) -> VmExecutionAdapterResult<u64> {
+    match chain_id {
+        ChainId::Bleep => Ok(0),
+        ChainId::Ethereum => Ok(1),
+        ChainId::Bitcoin => Ok(3),
+        ChainId::Solana => Ok(4),
+        ChainId::CosmosHub => Ok(5),
+        ChainId::Polkadot => Ok(6),
+        ChainId::Near => Ok(7),
+        ChainId::Sui => Ok(8),
+        ChainId::Aptos => Ok(9),
+        ChainId::EthereumL2(name) => Err(VmExecutionAdapterError::UnsupportedChainId(format!(
+            "evm-l2:{name}"
+        ))),
+        ChainId::Custom(name) => Err(VmExecutionAdapterError::UnsupportedChainId(format!(
+            "custom:{name}"
+        ))),
+    }
+}
+
+fn target_vm_tag(target: &TargetVm) -> VmExecutionAdapterResult<u8> {
+    match target {
+        TargetVm::Wasm => Ok(0),
+        TargetVm::Evm => Ok(1),
+        TargetVm::Zk => Ok(4),
+        TargetVm::Auto => Ok(5),
+        _ => Err(VmExecutionAdapterError::EngineMismatch),
+    }
+}
+
+/// Bind a canonical VM intent, its authenticated engine result, and its state
+/// diff into the execution-proof item model.
+///
+/// This function does not treat a signature commitment as signature validity:
+/// the caller must still perform conventional intent authentication. The
+/// identifier and timestamp must be explicit, deterministic proof context, and
+/// the intent gas limit must be the same limit used for diff conversion.
+pub fn execution_item_from_vm(
+    state: &ExecutionState,
+    intent: CanonicalIntent,
+    engine: VmEngine,
+    diff: &StateDiff,
+    gas_limit: u64,
+    reported_gas_used: u64,
+    issuance_delta: i128,
+    output: Vec<u8>,
+    success: bool,
+) -> VmExecutionAdapterResult<ExecutionItem> {
+    if intent.id == [0u8; 32] || intent.submitted_at == 0 {
+        return Err(VmExecutionAdapterError::InvalidIntentContext);
+    }
+    if intent.signature.is_empty() {
+        return Err(VmExecutionAdapterError::MissingIntentSignature);
+    }
+    if intent.gas_limit != gas_limit {
+        return Err(VmExecutionAdapterError::GasLimitMismatch {
+            intent: intent.gas_limit,
+            execution: gas_limit,
+        });
+    }
+    let engine_matches_kind = match intent.kind {
+        0 => engine != VmEngine::Zk,
+        1 | 2 => engine == VmEngine::Wasm || engine == VmEngine::Evm,
+        _ => false,
+    };
+    if !engine_matches_kind {
+        return Err(VmExecutionAdapterError::EngineMismatch);
+    }
+
+    let converted = execution_diff_from_vm(
+        state,
+        diff,
+        gas_limit,
+        reported_gas_used,
+        issuance_delta,
+    )?;
+    let item = ExecutionItem::Vm(VmExecution {
+        intent,
+        engine,
+        diff: converted,
+        output,
+        success,
+    });
+    // Apply the same checks used by proof generation, including rejection of
+    // failed executions with a nonempty diff and unsupported intent kinds.
+    let _ = item.to_diff(state)?;
+    Ok(item)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use bleep_vm::execution::state_transition::CodeDeployment;
     use bleep_zkp::execution_model::ExecutionAccount;
+
+    fn intent() -> CanonicalIntent {
+        CanonicalIntent {
+            id: [7u8; 32],
+            signature: vec![7u8; 64],
+            submitted_at: 42,
+            kind: 1,
+            target_vm: 0,
+            contract: [2u8; 32],
+            gas_limit: 30_000,
+            ..CanonicalIntent::default()
+        }
+    }
 
     fn state() -> ExecutionState {
         let mut state = ExecutionState::new(100);
@@ -281,6 +473,161 @@ mod tests {
         assert!(matches!(
             execution_diff_from_vm(&state, &duplicate_code, 0, 0, 0),
             Err(VmExecutionAdapterError::DuplicateCodeUpdate(_))
+        ));
+    }
+
+    #[test]
+    fn canonical_intent_uses_explicit_context_and_preserves_legacy_signature() {
+        use bleep_vm::intent::TransferIntent;
+
+        let make_intent = || {
+            Intent::new_unsigned(
+                IntentKind::Transfer(TransferIntent {
+                    from: [1u8; 32],
+                    to: [2u8; 32],
+                    amount: 100,
+                    memo: Some("memo".into()),
+                }),
+                ChainId::Bleep,
+            )
+        };
+        let mut live = make_intent();
+        live.signature = vec![7u8; 64];
+        live.signer = [3u8; 32];
+        let context = ExecutionIntentContext {
+            id: [7u8; 32],
+            submitted_at: 42,
+        };
+        let canonical = canonical_intent_from_intent(&live, context, VmEngine::Wasm)
+            .expect("convert live intent");
+        assert_eq!(canonical.id, context.id);
+        assert_eq!(canonical.submitted_at, context.submitted_at);
+        assert_eq!(canonical.signature, live.signature);
+        assert_eq!(canonical.source_chain, 0);
+        assert_eq!(canonical.target_vm, 0);
+        assert_eq!(canonical.kind, 0);
+        assert_eq!(canonical.value, 100);
+
+        // UUID and wall-clock fields on the live intent are not proof inputs.
+        let other = make_intent();
+        assert_eq!(
+            canonical_intent_from_intent(&other, context, VmEngine::Wasm).unwrap(),
+            CanonicalIntent {
+                signature: Vec::new(),
+                signer: [0u8; 32],
+                ..canonical.clone()
+            }
+        );
+
+        let mut named_chain = make_intent();
+        named_chain.source_chain = ChainId::Custom("example".into());
+        assert!(matches!(
+            canonical_intent_from_intent(&named_chain, context, VmEngine::Wasm),
+            Err(VmExecutionAdapterError::UnsupportedChainId(_))
+        ));
+    }
+
+    #[test]
+    fn vm_item_binds_intent_diff_and_rejects_unauthenticated_or_failed_results() {
+        let state = state();
+        let mut diff = StateDiff::empty();
+        diff.add_balance_update([1u8; 32], -30);
+        diff.add_balance_update([2u8; 32], 30);
+        diff.increment_nonce([1u8; 32], 0);
+        diff.write_storage([2u8; 32], [9u8; 32], None, Some([7u8; 32]));
+        diff.deploy_code([2u8; 32], vec![1u8, 2, 3, 4]);
+        diff.gas_charged = 21_000;
+
+        let item = execution_item_from_vm(
+            &state,
+            intent(),
+            VmEngine::Wasm,
+            &diff,
+            30_000,
+            21_000,
+            0,
+            vec![9, 8, 7],
+            true,
+        )
+        .expect("bind VM item");
+        let ExecutionItem::Vm(vm) = &item else {
+            panic!("VM adapter returned a non-VM item");
+        };
+        assert_eq!(vm.intent.id, [7u8; 32]);
+        assert_eq!(vm.output, vec![9, 8, 7]);
+        assert!(vm.success);
+        assert_eq!(vm.diff.gas_used, 21_000);
+        assert_eq!(vm.diff.balances.get(&[1u8; 32]), Some(&-30));
+
+        let mut bad_context = intent();
+        bad_context.id = [0u8; 32];
+        assert!(matches!(
+            execution_item_from_vm(
+                &state,
+                bad_context,
+                VmEngine::Wasm,
+                &diff,
+                30_000,
+                21_000,
+                0,
+                vec![],
+                true,
+            ),
+            Err(VmExecutionAdapterError::InvalidIntentContext)
+        ));
+
+        let mut unsigned = intent();
+        unsigned.signature.clear();
+        assert!(matches!(
+            execution_item_from_vm(
+                &state,
+                unsigned,
+                VmEngine::Wasm,
+                &diff,
+                30_000,
+                21_000,
+                0,
+                vec![],
+                true,
+            ),
+            Err(VmExecutionAdapterError::MissingIntentSignature)
+        ));
+
+        let mut wrong_gas = intent();
+        wrong_gas.gas_limit = 29_999;
+        assert!(matches!(
+            execution_item_from_vm(
+                &state,
+                wrong_gas,
+                VmEngine::Wasm,
+                &diff,
+                30_000,
+                21_000,
+                0,
+                vec![],
+                true,
+            ),
+            Err(VmExecutionAdapterError::GasLimitMismatch { .. })
+        ));
+
+        let mut failed_diff = StateDiff::empty();
+        failed_diff.add_balance_update([1u8; 32], -1);
+        failed_diff.add_balance_update([2u8; 32], 1);
+        assert!(matches!(
+            execution_item_from_vm(
+                &state,
+                intent(),
+                VmEngine::Wasm,
+                &failed_diff,
+                30_000,
+                0,
+                0,
+                vec![],
+                false,
+            ),
+            Err(VmExecutionAdapterError::Model(
+                ExecutionModelError::FailedExecutionHasDiff
+            ))
         ));
     }
 

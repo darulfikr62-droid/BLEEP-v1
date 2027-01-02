@@ -276,7 +276,17 @@ impl ExecutionState {
     /// Apply a complete diff to a cloned state. The caller receives a new
     /// value only after every check and the final supply invariant succeed.
     pub fn apply_diff(&self, diff: &ExecutionDiff) -> ExecutionModelResult<Self> {
+        self.validate()?;
         diff.validate_shape()?;
+        let balance_delta = diff.balances.values().try_fold(0i128, |total, delta| {
+            total.checked_add(*delta).ok_or(ExecutionModelError::Overflow)
+        })?;
+        if balance_delta != diff.issuance_delta {
+            return Err(ExecutionModelError::InvalidDiff(format!(
+                "balance delta {balance_delta} does not match issuance delta {}",
+                diff.issuance_delta
+            )));
+        }
         let mut next = self.clone();
 
         for (account, delta) in &diff.balances {
@@ -325,22 +335,9 @@ impl ExecutionState {
             );
         }
 
-        for ((contract, key), update) in &diff.storage {
-            if !next.accounts.contains_key(contract) {
-                return Err(ExecutionModelError::InvalidState(
-                    "storage update has no contract account".into(),
-                ));
-            }
-            let current = next.storage.get(&(*contract, *key)).copied();
-            if current != update.old_value {
-                return Err(ExecutionModelError::StorageMismatch);
-            }
-            match update.new_value {
-                Some(value) => next.storage.insert((*contract, *key), value),
-                None => next.storage.remove(&(*contract, *key)),
-            };
-        }
-
+        // Apply code before storage so a diff can deploy a new contract and
+        // write its initial storage atomically. The original state is never
+        // mutated if any later check fails.
         for (address, update) in &diff.code {
             let current = next.code.get(address).cloned();
             if current != update.old_code {
@@ -370,6 +367,22 @@ impl ExecutionState {
                     );
                 }
             }
+        }
+
+        for ((contract, key), update) in &diff.storage {
+            if !next.accounts.contains_key(contract) {
+                return Err(ExecutionModelError::InvalidState(
+                    "storage update has no contract account".into(),
+                ));
+            }
+            let current = next.storage.get(&(*contract, *key)).copied();
+            if current != update.old_value {
+                return Err(ExecutionModelError::StorageMismatch);
+            }
+            match update.new_value {
+                Some(value) => next.storage.insert((*contract, *key), value),
+                None => next.storage.remove(&(*contract, *key)),
+            };
         }
 
         if diff.issuance_delta >= 0 {
@@ -1075,14 +1088,16 @@ impl ExecutionItem {
                 if vm.intent.kind > 2 {
                     return Err(ExecutionModelError::UnsupportedIntent);
                 }
-                if vm.intent.kind == 0 && vm.engine != VmEngine::Native {
+                // Transfer intents can be routed to any supported local engine.
+                // Contract calls and deployments are VM-only operations; ZK
+                // verification is a separate, unsupported intent kind here.
+                if vm.engine == VmEngine::Zk
+                    || (vm.intent.kind != 0 && vm.engine == VmEngine::Native)
+                {
                     return Err(ExecutionModelError::UnsupportedEngine(format!(
                         "{:?}",
                         vm.engine
                     )));
-                }
-                if vm.intent.kind != 0 && vm.engine == VmEngine::Native {
-                    return Err(ExecutionModelError::UnsupportedEngine("native".into()));
                 }
                 vm.diff.validate_shape()?;
                 Ok(vm.diff.clone())
@@ -1348,6 +1363,54 @@ mod tests {
             state.apply_diff(&diff),
             Err(ExecutionModelError::StorageMismatch)
         ));
+    }
+
+    #[test]
+    fn diff_deploys_code_and_writes_initial_storage_atomically() {
+        let state = ExecutionState::new(0);
+        let contract = [4u8; 32];
+        let key = [5u8; 32];
+        let value = [6u8; 32];
+        let mut diff = ExecutionDiff::default();
+        diff.code.insert(
+            contract,
+            CodeChange {
+                old_code: None,
+                new_code: Some(b"bytecode".to_vec()),
+            },
+        );
+        diff.storage.insert(
+            (contract, key),
+            StorageChange {
+                old_value: None,
+                new_value: Some(value),
+            },
+        );
+
+        let next = state.apply_diff(&diff).expect("atomic contract deployment");
+        assert_eq!(next.storage.get(&(contract, key)), Some(&value));
+        assert_eq!(
+            next.accounts.get(&contract).unwrap().code_hash,
+            Some(ExecutionState::code_hash(b"bytecode"))
+        );
+
+        let mut invalid = diff;
+        invalid.storage.get_mut(&(contract, key)).unwrap().old_value = Some([9u8; 32]);
+        assert!(state.apply_diff(&invalid).is_err());
+        assert_eq!(state, ExecutionState::new(0));
+    }
+
+    #[test]
+    fn diff_rejects_supply_mismatch_without_mutating_state() {
+        let state = self::state();
+        let alice = ExecutionState::account_id("alice");
+        let mut diff = ExecutionDiff::default();
+        diff.balances.insert(alice, -1);
+        assert!(matches!(
+            state.apply_diff(&diff),
+            Err(ExecutionModelError::InvalidDiff(_))
+        ));
+        assert_eq!(state, self::state());
     }
 
     #[test]
