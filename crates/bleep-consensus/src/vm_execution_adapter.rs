@@ -10,9 +10,11 @@
 //! units as `StateDiff::gas_charged`; router values in different units must be
 //! normalized and checked by the caller before this function is called.
 
+use bleep_vm::execution::executor::ExecutionOutcome;
 use bleep_vm::execution::state_transition::StateDiff;
 use bleep_vm::execution_encoding::ExecutionIntentContext;
 use bleep_vm::intent::{Intent, IntentKind, TargetVm};
+use bleep_vm::runtime::gas_model::GasModel;
 use bleep_vm::types::ChainId;
 use bleep_zkp::execution_model::{
     AccountId, CanonicalIntent, CodeChange, ExecutionDiff, ExecutionEvent, ExecutionItem,
@@ -33,6 +35,14 @@ pub enum VmExecutionAdapterError {
     NoncePreStateMismatch(AccountId),
     #[error("VM gas accounting mismatch: diff charged {charged}, reported {reported}")]
     GasMismatch { charged: u64, reported: u64 },
+    #[error("VM outcome intent UUID does not match the live intent")]
+    IntentMismatch,
+    #[error("VM router target does not match the live intent")]
+    RouterTargetMismatch,
+    #[error("VM engine name does not match the selected proof engine")]
+    EngineNameMismatch,
+    #[error("VM normalized gas mismatch: expected {expected}, outcome reported {actual}")]
+    NormalizedGasMismatch { expected: u64, actual: u64 },
     #[error("VM gas limit {limit} is below gas used {used}")]
     GasUnderflow { limit: u64, used: u64 },
     #[error("VM balance delta {balance_delta} does not match issuance delta {issuance_delta}")]
@@ -304,6 +314,69 @@ fn target_vm_tag(target: &TargetVm) -> VmExecutionAdapterResult<u8> {
         TargetVm::Auto => Ok(5),
         _ => Err(VmExecutionAdapterError::EngineMismatch),
     }
+}
+
+/// Convert a live, explicitly targeted VM execution outcome into a proof item.
+///
+/// This is the boundary between the router and the execution model. It rejects
+/// ambiguous `Auto` targets, mismatched router outcomes, engine-name changes,
+/// and raw/normalized gas discrepancies before any proof is generated. The
+/// caller still must authenticate the intent conventionally and authorize the
+/// explicit proof identifier/timestamp in `context`.
+pub fn execution_item_from_outcome(
+    state: &ExecutionState,
+    live_intent: &Intent,
+    outcome: &ExecutionOutcome,
+    context: ExecutionIntentContext,
+    engine: VmEngine,
+    issuance_delta: i128,
+) -> VmExecutionAdapterResult<ExecutionItem> {
+    let routed = &outcome.routed_result;
+    if routed.intent_id != live_intent.id {
+        return Err(VmExecutionAdapterError::IntentMismatch);
+    }
+    let target = live_intent.target_vm();
+    if routed.vm != format!("{target:?}") {
+        return Err(VmExecutionAdapterError::RouterTargetMismatch);
+    }
+    let expected_engine_name = match engine {
+        VmEngine::Evm => "evm-revm",
+        VmEngine::Wasm => "wasm-wasmer",
+        VmEngine::Zk => "zk-pq",
+        VmEngine::Native => return Err(VmExecutionAdapterError::EngineMismatch),
+    };
+    if routed.engine_name != expected_engine_name {
+        return Err(VmExecutionAdapterError::EngineNameMismatch);
+    }
+
+    let canonical = canonical_intent_from_intent(live_intent, context, engine)?;
+    // The router normalizes transfer gas as EVM gas even though transfer
+    // intents are routed through the WASM engine. Preserve that rule here.
+    let gas_target = if matches!(&live_intent.kind, IntentKind::Transfer(_)) {
+        TargetVm::Evm
+    } else {
+        target
+    };
+    let expected_bleep_gas =
+        GasModel::default().normalise(routed.result.gas_used, &gas_target);
+    if outcome.bleep_gas != expected_bleep_gas {
+        return Err(VmExecutionAdapterError::NormalizedGasMismatch {
+            expected: expected_bleep_gas,
+            actual: outcome.bleep_gas,
+        });
+    }
+
+    execution_item_from_vm(
+        state,
+        canonical,
+        engine,
+        &routed.result.state_diff,
+        live_intent.gas_limit(),
+        routed.result.gas_used,
+        issuance_delta,
+        routed.result.output.clone(),
+        routed.result.success,
+    )
 }
 
 /// Bind a canonical VM intent, its authenticated engine result, and its state
@@ -629,6 +702,107 @@ mod tests {
             Err(VmExecutionAdapterError::Model(
                 ExecutionModelError::FailedExecutionHasDiff
             ))
+        ));
+    }
+
+    #[test]
+    fn live_outcome_preserves_intent_engine_diff_and_gas() {
+        let mut live = Intent::new_unsigned(
+            IntentKind::ContractCall(bleep_vm::intent::ContractCallIntent {
+                target_vm: TargetVm::Evm,
+                contract: [2u8; 32],
+                calldata: vec![1, 2, 3],
+                gas_limit: 30_000,
+                value: 0,
+                hints: Default::default(),
+            }),
+            ChainId::Bleep,
+        );
+        live.signature = vec![7u8; 64];
+        let mut diff = StateDiff::empty();
+        diff.add_balance_update([1u8; 32], -30);
+        diff.add_balance_update([2u8; 32], 30);
+        diff.increment_nonce([1u8; 32], 0);
+        diff.gas_charged = 21_000;
+        let mut outcome = ExecutionOutcome {
+            routed_result: bleep_vm::router::vm_router::RoutedResult {
+                intent_id: live.id,
+                engine_name: "evm-revm".into(),
+                vm: "Evm".into(),
+                result: bleep_vm::router::vm_router::EngineResult {
+                    success: true,
+                    output: vec![9],
+                    gas_used: 21_000,
+                    state_diff: diff,
+                    logs: vec![],
+                    revert_reason: None,
+                    exec_time: std::time::Duration::ZERO,
+                },
+                bleep_gas: 21_000,
+            },
+            transition: None,
+            bleep_gas: 21_000,
+            total_time: std::time::Duration::ZERO,
+        };
+        let execution_state = state();
+        let context = ExecutionIntentContext {
+            id: [7u8; 32],
+            submitted_at: 42,
+        };
+        let item = execution_item_from_outcome(
+            &execution_state,
+            &live,
+            &outcome,
+            context,
+            VmEngine::Evm,
+            0,
+        )
+        .expect("live outcome converts to execution item");
+        let ExecutionItem::Vm(vm) = item else {
+            panic!("live outcome must remain a VM execution item");
+        };
+        assert_eq!(vm.intent.id, [7u8; 32]);
+        assert_eq!(vm.engine, VmEngine::Evm);
+        assert_eq!(vm.output, vec![9]);
+        assert_eq!(vm.diff.balances.get(&[1u8; 32]), Some(&-30));
+
+        let other_live = Intent::new_unsigned(live.kind.clone(), ChainId::Bleep);
+        assert!(matches!(
+            execution_item_from_outcome(
+                &execution_state,
+                &other_live,
+                &outcome,
+                context,
+                VmEngine::Evm,
+                0,
+            ),
+            Err(VmExecutionAdapterError::IntentMismatch)
+        ));
+
+        outcome.bleep_gas += 1;
+        assert!(matches!(
+            execution_item_from_outcome(
+                &execution_state,
+                &live,
+                &outcome,
+                context,
+                VmEngine::Evm,
+                0,
+            ),
+            Err(VmExecutionAdapterError::NormalizedGasMismatch { .. })
+        ));
+        outcome.bleep_gas -= 1;
+        outcome.routed_result.engine_name = "unexpected-engine".into();
+        assert!(matches!(
+            execution_item_from_outcome(
+                &execution_state,
+                &live,
+                &outcome,
+                context,
+                VmEngine::Evm,
+                0,
+            ),
+            Err(VmExecutionAdapterError::EngineNameMismatch)
         ));
     }
 

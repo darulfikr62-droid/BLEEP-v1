@@ -55,8 +55,11 @@ tests, benchmarks, and review gates below are complete.
   intent encoding with explicit proof context and sorted hints. It does not
   change legacy intent signatures. `bleep-consensus/src/vm_execution_adapter.rs`
   adds deterministic live-intent conversion, engine/kind checks, and conversion
-  of a VM result into an execution item; general router-to-block VM diff and
-  engine-trace composition is still not implemented.
+  of a VM result into an execution item. `execution_item_from_outcome` also
+  binds an explicitly targeted live outcome by UUID, router target, engine
+  name, raw/normalized gas, canonical intent, and diff; ambiguous `Auto`
+  routing is rejected. General router-to-block VM diff and engine-trace
+  composition is still not implemented.
 - `bleep-core/src/block.rs` adds a versioned inner envelope that nests the
   existing execution envelope beside the unchanged legacy extended-STARK bytes.
   Composite verification derives the exact block body/header/signer context and

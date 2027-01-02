@@ -3,7 +3,8 @@
 //! This is a new execution-proof encoding, not the legacy transaction hash or
 //! signature payload. It preserves all transaction fields, uses explicit
 //! length prefixes, and widens block-body `u64` money values to ledger `u128`
-//! values without truncation. It is not connected to live validation yet.
+//! values without truncation. Native block production and verification use the
+//! same adapter; VM intents have a separate versioned encoding.
 
 use sha3::{Digest, Sha3_256};
 use thiserror::Error;
@@ -196,7 +197,7 @@ mod tests {
         ));
 
         let mut excessive = transaction();
-        excessive.amount = MAX_TRANSACTION_AMOUNT + 1;
+        excessive.amount = crate::transaction::MAX_TRANSACTION_AMOUNT + 1;
         assert!(matches!(
             canonical_execution_transaction(&excessive),
             Err(ExecutionEncodingError::MoneyOutOfRange)
