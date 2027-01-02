@@ -336,7 +336,14 @@ pub fn execution_item_from_outcome(
         return Err(VmExecutionAdapterError::IntentMismatch);
     }
     let target = live_intent.target_vm();
-    if routed.vm != format!("{target:?}") {
+    let target_name = match &target {
+        TargetVm::Wasm => "Wasm",
+        TargetVm::Evm => "Evm",
+        TargetVm::Zk => "Zk",
+        TargetVm::Auto => "Auto",
+        _ => return Err(VmExecutionAdapterError::EngineMismatch),
+    };
+    if routed.vm.as_str() != target_name {
         return Err(VmExecutionAdapterError::RouterTargetMismatch);
     }
     let expected_engine_name = match engine {
@@ -345,7 +352,7 @@ pub fn execution_item_from_outcome(
         VmEngine::Zk => "zk-pq",
         VmEngine::Native => return Err(VmExecutionAdapterError::EngineMismatch),
     };
-    if routed.engine_name != expected_engine_name {
+    if routed.engine_name.as_str() != expected_engine_name {
         return Err(VmExecutionAdapterError::EngineNameMismatch);
     }
 

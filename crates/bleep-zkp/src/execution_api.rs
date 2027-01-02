@@ -529,6 +529,27 @@ mod tests {
     }
 
     #[test]
+    fn execution_proof_benchmark_reports_timing_and_size() {
+        let (context, state, items) = fixture();
+        let prove_started = std::time::Instant::now();
+        let envelope = ExecutionProofGenerator::generate(&context, &state, &items, true)
+            .expect("generate benchmark proof");
+        let prove_ms = prove_started.elapsed().as_secs_f64() * 1_000.0;
+        let encoded = envelope.to_bytes().expect("encode benchmark envelope");
+        let verify_started = std::time::Instant::now();
+        let outcome = ExecutionProofVerifier::verify(&envelope, &context, &state, true)
+            .expect("verify benchmark proof");
+        let verify_ms = verify_started.elapsed().as_secs_f64() * 1_000.0;
+        assert_eq!(outcome.post_state, envelope.decode_payload().unwrap().after);
+        println!(
+            "execution-proof benchmark: items={} prove_ms={prove_ms:.3} verify_ms={verify_ms:.3} envelope_bytes={} stark_bytes={}",
+            items.len(),
+            encoded.len(),
+            envelope.decode_payload().unwrap().stark_proof.len()
+        );
+    }
+
+    #[test]
     fn authentication_and_tampering_fail_closed() {
         let (context, state, items) = fixture();
         assert!(ExecutionProofGenerator::generate(&context, &state, &items, false).is_err());
