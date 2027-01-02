@@ -26,6 +26,8 @@ pub const EXECUTION_OPERATION_COMMITMENT_DOMAIN: &[u8] =
     b"BLEEP:EXECUTION:OPERATION:COMMITMENT:V1\0";
 pub const EXECUTION_MAX_OPERATIONS: usize = 64;
 pub const EXECUTION_MAX_STATE_BYTES: usize = 16 * 1024 * 1024;
+/// Protocol supply cap in the same micro-BLEEP units as `StateManager`.
+pub const EXECUTION_MAX_SUPPLY: u128 = 200_000_000 * 100_000_000;
 
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
 pub enum ExecutionModelError {
@@ -61,6 +63,8 @@ pub enum ExecutionModelError {
     CodeMismatch,
     #[error("issued supply does not equal the sum of account balances")]
     SupplyInvariant,
+    #[error("issued supply exceeds the protocol supply cap")]
+    SupplyCapExceeded,
     #[error("execution diff has an invalid shape: {0}")]
     InvalidDiff(String),
     #[error("operation count {count} exceeds the execution limit {max}")]
@@ -154,6 +158,9 @@ impl ExecutionState {
                     ));
                 }
             }
+        }
+        if total > EXECUTION_MAX_SUPPLY || self.issued_supply > EXECUTION_MAX_SUPPLY {
+            return Err(ExecutionModelError::SupplyCapExceeded);
         }
         if total != self.issued_supply {
             return Err(ExecutionModelError::SupplyInvariant);
@@ -1415,6 +1422,28 @@ mod tests {
         invalid.storage.get_mut(&(contract, key)).unwrap().old_value = Some([9u8; 32]);
         assert!(state.apply_diff(&invalid).is_err());
         assert_eq!(state, ExecutionState::new(0));
+    }
+
+    #[test]
+    fn diff_rejects_supply_cap_overflow_without_mutating_state() {
+        let alice = ExecutionState::account_id("alice");
+        let mut state = ExecutionState::new(EXECUTION_MAX_SUPPLY);
+        state.accounts.insert(
+            alice,
+            ExecutionAccount {
+                balance: EXECUTION_MAX_SUPPLY,
+                nonce: 0,
+                code_hash: None,
+            },
+        );
+        let mut diff = ExecutionDiff::default();
+        diff.balances.insert(alice, 1);
+        diff.issuance_delta = 1;
+        assert!(matches!(
+            state.apply_diff(&diff),
+            Err(ExecutionModelError::SupplyCapExceeded)
+        ));
+        assert_eq!(state.issued_supply, EXECUTION_MAX_SUPPLY);
     }
 
     #[test]

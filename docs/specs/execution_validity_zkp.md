@@ -47,20 +47,31 @@ tests, benchmarks, and review gates below are complete.
   enabled; dependency debug-assertion overrides are not an acceptance gate.
 - Native witness encoding added in `crates/bleep-core/src/execution.rs`:
   domain-separated transaction encoding, lossless block/ledger equivalence,
-  and execution-transaction commitments. `execution_adapter.rs` adds fail-closed
-  native transfer/state-snapshot adapters and differential/negative tests;
-  validator-stake and incomplete code state are rejected rather than relabelled.
+  and execution-transaction commitments. `execution_adapter.rs` now covers
+  transfers and canonical validator-stake receivers, with explicit action input
+  for issuance/burn. Differential tests compare adapted transitions with
+  `StateManager`; incomplete code state remains rejected.
 - `bleep-vm/src/execution_encoding.rs` adds a separate versioned deterministic
   intent encoding with explicit proof context and sorted hints. It does not
-  change legacy intent signatures or connect a live VM result to a proof.
-- `bleep-consensus/src/vm_execution_adapter.rs` converts VM state diffs against
-  an execution pre-state, derives old code, checks gas/supply invariants, and
-  applies the converted transition to a cloned state. It is not yet a live
-  router-to-block proof binding.
-- The new types are not connected to block production or `Block::verify_zkp()`.
-  Full native/VM semantics, live state-diff integration, block aggregation,
-  composition, benchmarks, and node/protocol-version gates remain implementation
-  work under Phases B–E.
+  change legacy intent signatures. `bleep-consensus/src/vm_execution_adapter.rs`
+  adds deterministic live-intent conversion, engine/kind checks, and conversion
+  of a VM result into an execution item; general router-to-block VM diff and
+  engine-trace composition is still not implemented.
+- `bleep-core/src/block.rs` adds a versioned inner envelope that nests the
+  existing execution envelope beside the unchanged legacy extended-STARK bytes.
+  Composite verification derives the exact block body/header/signer context and
+  can optionally bind authoritative pre/post snapshots. Legacy envelopes remain
+  on their original path.
+- `BlockProducer` has an explicit `execution_validity_proofs` configuration gate
+  (default off for compatibility). When enabled it captures and differentially
+  checks native execution snapshots, composes the proof, and verifies it before
+  commit. `BlockchainState` performs the corresponding authoritative pre-state
+  preflight for composite blocks. This is native block composition, not yet a
+  general VM engine-trace proof or a full state-constrained execution AIR.
+- Full native/VM circuit semantics, live VM state-diff/trace integration,
+  recursive aggregation, complete block/instruction benchmarks, node release
+  gates, and independent cryptographic review remain implementation work under
+  Phases B–E.
 
 ## Why the current proof cannot be reused as the execution circuit
 
