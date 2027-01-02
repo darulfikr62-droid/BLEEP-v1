@@ -19,6 +19,7 @@ pub type AccountId = [u8; 32];
 pub type Word = [u8; 32];
 
 pub const EXECUTION_ACCOUNT_DOMAIN: &[u8] = b"BLEEP:EXECUTION:ACCOUNT:V1\0";
+pub const EXECUTION_CHAIN_ID_DOMAIN: &[u8] = b"BLEEP:EXECUTION:CHAIN_ID:V1\0";
 pub const EXECUTION_STATE_ROOT_DOMAIN: &[u8] = b"BLEEP:EXECUTION:STATE:ROOT:V2\0";
 pub const EXECUTION_OPERATION_DOMAIN: &[u8] = b"BLEEP:EXECUTION:OPERATION:V1\0";
 pub const EXECUTION_OPERATION_COMMITMENT_DOMAIN: &[u8] =
@@ -121,6 +122,10 @@ impl ExecutionState {
         hasher.update((address.len() as u64).to_le_bytes());
         hasher.update(address.as_bytes());
         hasher.finalize().into()
+    }
+
+    pub fn chain_id_commitment(chain_id: &str) -> [u8; 32] {
+        hash_with_domain(EXECUTION_CHAIN_ID_DOMAIN, chain_id.as_bytes())
     }
 
     pub fn code_hash(bytecode: &[u8]) -> Word {
@@ -1288,6 +1293,18 @@ mod tests {
             fee_treasury: [9u8; 32],
             stake_account: [8u8; 32],
         })
+    }
+
+    #[test]
+    fn chain_id_commitment_has_a_stable_domain_separated_vector() {
+        assert_eq!(
+            hex::encode(ExecutionState::chain_id_commitment("BLEEP-test")),
+            "9ef31520717d23cc668c3cbb1e18aea1c6b7c801a945b39335d510e194dcc9b9"
+        );
+        assert_ne!(
+            ExecutionState::chain_id_commitment("BLEEP-test"),
+            ExecutionState::chain_id_commitment("BLEEP-other")
+        );
     }
 
     #[test]

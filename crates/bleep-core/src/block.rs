@@ -30,8 +30,12 @@ use sha3::{Digest, Sha3_256};
 
 use bleep_sig_availability::compute_sig_commitment;
 use bleep_zkp::{
-    bleep_proof_options, ExtendedBlockPublicInputs, ParallelBatchSigProver, EXTENDED_STARK_MAGIC,
-    EXT_PUB_INPUTS_LEN,
+    bleep_proof_options,
+    execution_api::{
+        ExecutionBlockContext, ExecutionProofVerifier, ExecutionValidityEnvelope,
+    },
+    execution_model::ExecutionState,
+    ExtendedBlockPublicInputs, ParallelBatchSigProver, EXTENDED_STARK_MAGIC, EXT_PUB_INPUTS_LEN,
 };
 
 // Transaction signature helpers used by block compaction and validation.
@@ -65,6 +69,11 @@ pub const VRF_OUTPUT_LEN: usize = 32;
 pub const VRF_PROOF_LEN: usize = 64;
 pub const VRF_STARK_ENVELOPE_HEADER_LEN: usize =
     VRF_STARK_ENVELOPE_MAGIC.len() + VRF_OUTPUT_LEN + VRF_PROOF_LEN;
+/// Versioned inner envelope for blocks carrying both the legacy extended proof
+/// and the execution-validity proof. The outer VRF envelope and all legacy
+/// encodings remain unchanged.
+pub const EXECUTION_BLOCK_PROOF_MAGIC: &[u8] = b"BLEEP_EXEC_BLOCK_V1";
+const EXECUTION_BLOCK_PROOF_HEADER_LEN: usize = EXECUTION_BLOCK_PROOF_MAGIC.len() + 8;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Transaction {
@@ -635,15 +644,34 @@ impl Block {
         &self,
         expected_blocks_per_epoch: Option<u64>,
     ) -> bool {
+        if expected_blocks_per_epoch == Some(0) {
+            return false;
+        }
         if self.zk_proof.is_empty() {
             return self.index == 0 && self.validator_signature.is_empty();
         }
         if self.protocol_version >= 5 {
-            let Some((_, _, stark_proof)) = self.vrf_stark_proof_parts() else {
+            let Some((_, _, proof_segment)) = self.vrf_stark_proof_parts() else {
                 return false;
             };
-            stark_proof.starts_with(EXTENDED_STARK_MAGIC)
-                && self.verify_extended_stark_zkp(stark_proof, expected_blocks_per_epoch)
+            let (extended_proof, execution_proof) =
+                match Self::split_execution_block_proof(proof_segment) {
+                    Ok(Some((extended, execution))) => (extended, Some(execution)),
+                    Ok(None) => (proof_segment, None),
+                    Err(error) => {
+                        log::error!("Invalid execution block proof envelope: {error}");
+                        return false;
+                    }
+                };
+            if !extended_proof.starts_with(EXTENDED_STARK_MAGIC)
+                || !self.verify_extended_stark_zkp(extended_proof, expected_blocks_per_epoch)
+            {
+                return false;
+            }
+            match execution_proof {
+                Some(bytes) => self.verify_execution_block_proof_bytes(bytes, expected_blocks_per_epoch),
+                None => true,
+            }
         } else {
             self.zk_proof.starts_with(EXTENDED_STARK_MAGIC)
                 && self.verify_extended_stark_zkp(&self.zk_proof, expected_blocks_per_epoch)
@@ -664,6 +692,229 @@ impl Block {
             &self.zk_proof[proof_start..stark_start],
             &self.zk_proof[stark_start..],
         ))
+    }
+
+    /// Encode a versioned inner proof segment without changing the outer VRF
+    /// envelope or the legacy extended-STARK byte format.
+    pub fn encode_execution_block_proof(
+        extended_proof: &[u8],
+        execution: &ExecutionValidityEnvelope,
+    ) -> Result<Vec<u8>, String> {
+        if !extended_proof.starts_with(EXTENDED_STARK_MAGIC) {
+            return Err("extended proof has an invalid magic prefix".into());
+        }
+        let execution = execution
+            .to_bytes()
+            .map_err(|error| format!("execution envelope encoding failed: {error}"))?;
+        let extended_len = u32::try_from(extended_proof.len())
+            .map_err(|_| "extended proof is too large".to_string())?;
+        let execution_len = u32::try_from(execution.len())
+            .map_err(|_| "execution proof is too large".to_string())?;
+        let capacity = EXECUTION_BLOCK_PROOF_HEADER_LEN
+            .checked_add(extended_proof.len())
+            .and_then(|length| length.checked_add(execution.len()))
+            .ok_or_else(|| "execution block proof length overflow".to_string())?;
+        let mut out = Vec::with_capacity(capacity);
+        out.extend_from_slice(EXECUTION_BLOCK_PROOF_MAGIC);
+        out.extend_from_slice(&extended_len.to_le_bytes());
+        out.extend_from_slice(&execution_len.to_le_bytes());
+        out.extend_from_slice(extended_proof);
+        out.extend_from_slice(&execution);
+        Ok(out)
+    }
+
+    fn split_execution_block_proof(
+        bytes: &[u8],
+    ) -> Result<Option<(&[u8], &[u8])>, String> {
+        if !bytes.starts_with(EXECUTION_BLOCK_PROOF_MAGIC) {
+            return Ok(None);
+        }
+        if bytes.len() < EXECUTION_BLOCK_PROOF_HEADER_LEN {
+            return Err("truncated execution block proof header".into());
+        }
+        let extended_len = u32::from_le_bytes(
+            bytes[EXECUTION_BLOCK_PROOF_MAGIC.len()..EXECUTION_BLOCK_PROOF_MAGIC.len() + 4]
+                .try_into()
+                .expect("fixed length"),
+        ) as usize;
+        let execution_len = u32::from_le_bytes(
+            bytes[EXECUTION_BLOCK_PROOF_MAGIC.len() + 4..EXECUTION_BLOCK_PROOF_HEADER_LEN]
+                .try_into()
+                .expect("fixed length"),
+        ) as usize;
+        if extended_len == 0 || execution_len == 0 {
+            return Err("empty execution block proof segment".into());
+        }
+        let execution_start = EXECUTION_BLOCK_PROOF_HEADER_LEN
+            .checked_add(extended_len)
+            .ok_or_else(|| "execution block proof length overflow".to_string())?;
+        let execution_end = execution_start
+            .checked_add(execution_len)
+            .ok_or_else(|| "execution block proof length overflow".to_string())?;
+        if execution_start > bytes.len() || execution_end != bytes.len() {
+            return Err("truncated or trailing execution block proof bytes".into());
+        }
+        Ok(Some((
+            &bytes[EXECUTION_BLOCK_PROOF_HEADER_LEN..execution_start],
+            &bytes[execution_start..execution_end],
+        )))
+    }
+
+    fn execution_block_proof_bytes(&self) -> Result<Option<&[u8]>, String> {
+        if self.protocol_version < 5 {
+            return Ok(None);
+        }
+        let Some((_, _, segment)) = self.vrf_stark_proof_parts() else {
+            return Ok(None);
+        };
+        match Self::split_execution_block_proof(segment)? {
+            Some((_, execution)) => Ok(Some(execution)),
+            None => Ok(None),
+        }
+    }
+
+    fn decode_execution_block_hash(hash: &str) -> Result<[u8; 32], String> {
+        let decoded = hex::decode(hash).map_err(|error| format!("invalid block hash: {error}"))?;
+        decoded
+            .try_into()
+            .map_err(|_| "block hash must contain exactly 32 bytes".to_string())
+    }
+
+    fn verify_execution_block_envelope(
+        &self,
+        envelope: &ExecutionValidityEnvelope,
+        expected_blocks_per_epoch: Option<u64>,
+        expected_before: Option<&ExecutionState>,
+        expected_after: Option<&ExecutionState>,
+        authenticate_transactions: bool,
+    ) -> Result<(), String> {
+        if self.transactions.is_empty() {
+            return Err("execution proof requires a nonempty block body".into());
+        }
+        let payload = envelope
+            .decode_payload()
+            .map_err(|error| format!("execution payload decode failed: {error}"))?;
+        let ledger_transactions = self
+            .transactions
+            .iter()
+            .map(crate::transaction::from_block_transaction)
+            .collect::<Vec<_>>();
+        let items = crate::execution_adapter::adapt_native_transfers(&ledger_transactions)
+            .map_err(|error| format!("block transaction adaptation failed: {error}"))?;
+        if payload.items.as_slice() != items.as_slice() {
+            return Err("execution items do not match the block body".into());
+        }
+        if authenticate_transactions
+            && !self
+                .transactions
+                .iter()
+                .all(|transaction| transaction.verify_signature())
+        {
+            return Err("block transaction authentication failed".into());
+        }
+
+        let blocks_per_epoch = envelope.public_inputs.blocks_per_epoch;
+        if blocks_per_epoch == 0
+            || expected_blocks_per_epoch.is_some_and(|expected| expected != blocks_per_epoch)
+        {
+            return Err("execution proof epoch configuration mismatch".into());
+        }
+        let signer = self
+            .validator_signature
+            .get(..SPHINCS_PK_LEN)
+            .ok_or_else(|| "block signer public key is missing".to_string())?;
+        let context = ExecutionBlockContext::body_commitments(
+            ExecutionState::chain_id_commitment(&self.chain_id),
+            self.index,
+            self.epoch_id,
+            self.shard_id,
+            blocks_per_epoch,
+            Self::decode_execution_block_hash(&self.previous_hash)?,
+            self.compute_hash_bytes(),
+            Sha3_256::digest(signer).into(),
+            &items,
+        )
+        .map_err(|error| format!("execution context derivation failed: {error}"))?;
+        ExecutionProofVerifier::verify(envelope, &context, &payload.before, true)
+            .map_err(|error| format!("execution proof verification failed: {error}"))?;
+        if expected_before.is_some_and(|before| &payload.before != before) {
+            return Err("execution pre-state does not match authoritative state".into());
+        }
+        if expected_after.is_some_and(|after| &payload.after != after) {
+            return Err("execution post-state does not match authoritative state".into());
+        }
+        Ok(())
+    }
+
+    fn verify_execution_block_proof_bytes(
+        &self,
+        bytes: &[u8],
+        expected_blocks_per_epoch: Option<u64>,
+    ) -> bool {
+        let envelope = match ExecutionValidityEnvelope::from_bytes(bytes) {
+            Ok(envelope) => envelope,
+            Err(error) => {
+                log::error!("Execution block proof decode failed: {error}");
+                return false;
+            }
+        };
+        if let Err(error) =
+            self.verify_execution_block_envelope(
+                &envelope,
+                expected_blocks_per_epoch,
+                None,
+                None,
+                false,
+            )
+        {
+            log::error!("{error}");
+            return false;
+        }
+        true
+    }
+
+    /// Verify the nested execution proof and its exact block-body binding.
+    /// Authoritative pre/post snapshots are deliberately separate arguments to
+    /// [`verify_execution_zkp_against_state`].
+    pub fn verify_execution_zkp(&self, expected_blocks_per_epoch: Option<u64>) -> bool {
+        let bytes = match self.execution_block_proof_bytes() {
+            Ok(Some(bytes)) => bytes,
+            Ok(None) => return false,
+            Err(error) => {
+                log::error!("{error}");
+                return false;
+            }
+        };
+        self.verify_execution_block_proof_bytes(bytes, expected_blocks_per_epoch)
+    }
+
+    /// Verify both proof layers and bind the execution transition to the actual
+    /// authoritative pre- and post-state snapshots.
+    pub fn verify_execution_zkp_against_state(
+        &self,
+        before: &ExecutionState,
+        after: &ExecutionState,
+        expected_blocks_per_epoch: Option<u64>,
+    ) -> bool {
+        if !self.verify_zkp_with_expected_blocks_per_epoch(expected_blocks_per_epoch) {
+            return false;
+        }
+        let bytes = match self.execution_block_proof_bytes() {
+            Ok(Some(bytes)) => bytes,
+            _ => return false,
+        };
+        let envelope = match ExecutionValidityEnvelope::from_bytes(bytes) {
+            Ok(envelope) => envelope,
+            Err(_) => return false,
+        };
+        self.verify_execution_block_envelope(
+            &envelope,
+            expected_blocks_per_epoch,
+            Some(before),
+            Some(after),
+            true,
+        )
+        .is_ok()
     }
 
     // ── Extended STARK verification ───────────────────────────────────────────
@@ -1058,6 +1309,33 @@ mod tests {
         block.validator_signature = vec![1, 2, 3];
         block.zk_proof = vec![4, 5, 6];
         assert_eq!(block.compute_hash(), hash);
+    }
+
+    #[test]
+    fn execution_block_proof_framing_rejects_truncation_and_trailing_bytes() {
+        let extended = [EXTENDED_STARK_MAGIC.as_slice(), &[1, 2, 3]].concat();
+        let execution = b"execution-envelope";
+        let mut encoded = Vec::new();
+        encoded.extend_from_slice(EXECUTION_BLOCK_PROOF_MAGIC);
+        encoded.extend_from_slice(&(extended.len() as u32).to_le_bytes());
+        encoded.extend_from_slice(&(execution.len() as u32).to_le_bytes());
+        encoded.extend_from_slice(&extended);
+        encoded.extend_from_slice(execution);
+
+        let (extended_out, execution_out) =
+            Block::split_execution_block_proof(&encoded).unwrap().unwrap();
+        assert_eq!(extended_out, extended);
+        assert_eq!(execution_out, execution);
+        assert!(Block::split_execution_block_proof(b"legacy-proof")
+            .unwrap()
+            .is_none());
+
+        let mut truncated = encoded.clone();
+        truncated.pop();
+        assert!(Block::split_execution_block_proof(&truncated).is_err());
+        let mut trailing = encoded;
+        trailing.push(0);
+        assert!(Block::split_execution_block_proof(&trailing).is_err());
     }
 
     #[test]
