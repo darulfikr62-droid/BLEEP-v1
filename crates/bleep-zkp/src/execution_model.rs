@@ -1427,11 +1427,20 @@ mod tests {
     #[test]
     fn diff_rejects_supply_cap_overflow_without_mutating_state() {
         let alice = ExecutionState::account_id("alice");
+        let bob = ExecutionState::account_id("bob");
         let mut state = ExecutionState::new(EXECUTION_MAX_SUPPLY);
         state.accounts.insert(
             alice,
             ExecutionAccount {
-                balance: EXECUTION_MAX_SUPPLY,
+                balance: EXECUTION_MAX_SUPPLY - 1,
+                nonce: 0,
+                code_hash: None,
+            },
+        );
+        state.accounts.insert(
+            bob,
+            ExecutionAccount {
+                balance: 1,
                 nonce: 0,
                 code_hash: None,
             },

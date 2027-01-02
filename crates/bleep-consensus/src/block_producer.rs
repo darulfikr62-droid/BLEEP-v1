@@ -1873,7 +1873,7 @@ mod real_transaction_benchmark {
     use bleep_crypto::tx_signer::{generate_tx_keypair, sign_tx_payload};
 
     #[tokio::test]
-    async fn independent_transactions_match_sequential_state_reference() {
+    async fn execution_proofs_match_sequential_state_reference() {
         let (sender_pk, sender_sk) = generate_tx_keypair();
         let sender = bleep_crypto::derive_account_address(&sender_pk);
         let receiver = "BLEEP1lifecycle-recipient";
