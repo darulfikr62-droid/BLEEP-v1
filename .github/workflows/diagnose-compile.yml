@@ -59,9 +59,11 @@ jobs:
           set +e
           zkp_status=0
           core_status=0
+          state_status=0
           cargo test --quiet --locked -p bleep-zkp --lib execution -- --test-threads=1 --nocapture > focused.zkp.raw 2>&1 || zkp_status=$?
           cargo test --quiet --locked -p bleep-core --lib execution -- --test-threads=1 --nocapture > focused.core.raw 2>&1 || core_status=$?
-          cat focused.zkp.raw focused.core.raw > focused.raw
+          cargo test --quiet --locked -p bleep-state --lib export_accounts -- --test-threads=1 --nocapture > focused.state.raw 2>&1 || state_status=$?
+          cat focused.zkp.raw focused.core.raw focused.state.raw > focused.raw
           grep -E '^[^ :]+:[0-9]+(:[0-9]+)?: (error|warning)|^error(\[|:)|^failures:|^test result:' focused.raw > focused.txt || true
           echo "focused diagnostic lines: $(wc -l < focused.txt)"
           cat focused.txt
@@ -69,8 +71,10 @@ jobs:
           cat focused.raw
           if [ "$zkp_status" -ne 0 ]; then
             echo "$zkp_status" > focused.status
-          else
+          elif [ "$core_status" -ne 0 ]; then
             echo "$core_status" > focused.status
+          else
+            echo "$state_status" > focused.status
           fi
           exit 0
 
@@ -94,7 +98,7 @@ jobs:
           import re
 
           chunks = []
-          for name in ("focused.zkp.raw", "focused.core.raw"):
+          for name in ("focused.zkp.raw", "focused.core.raw", "focused.state.raw"):
               path = Path(name)
               if not path.exists():
                   continue
@@ -170,6 +174,7 @@ jobs:
             focused.raw
             focused.zkp.raw
             focused.core.raw
+            focused.state.raw
             focused.status
           retention-days: 3
 

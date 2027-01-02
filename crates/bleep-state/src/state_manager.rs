@@ -7,7 +7,7 @@
 //!   - In-memory write-back cache for hot-path performance
 
 use serde::de::DeserializeOwned;
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fs::{self, File};
 use std::io::{Read, Write};
 #[cfg(unix)]
@@ -1316,6 +1316,34 @@ impl StateManager {
         Ok(())
     }
 
+    /// Export the complete authoritative account records, including zero-balance
+    /// accounts and nonces. Persistent records are overlaid by dirty cache entries,
+    /// matching `get_account` semantics. Malformed records are errors rather than
+    /// being silently replaced with defaults.
+    ///
+    /// This is a snapshot boundary for execution-proof adapters. It does not
+    /// synthesize bytecode or storage: callers must reject snapshots containing
+    /// code hashes until those components have an explicit representation.
+    pub fn export_accounts(&self) -> StateResult<BTreeMap<String, AccountState>> {
+        let mut accounts = BTreeMap::new();
+        for item in self.db.prefix_iterator(PREFIX_ACCOUNT) {
+            let (key, value) = item.map_err(|error| StateError::Storage(error.to_string()))?;
+            if !key.starts_with(PREFIX_ACCOUNT) {
+                break;
+            }
+            let address = std::str::from_utf8(&key[PREFIX_ACCOUNT.len()..])
+                .map_err(|error| StateError::Serialisation(error.to_string()))?
+                .to_string();
+            let account = serde_json::from_slice::<AccountState>(&value)
+                .map_err(|error| StateError::Serialisation(error.to_string()))?;
+            accounts.insert(address, account);
+        }
+        for (address, entry) in &self.cache {
+            accounts.insert(address.clone(), entry.state.clone());
+        }
+        Ok(accounts)
+    }
+
     /// Export account balances from persistent storage and in-memory cache.
     pub fn export_balances(&self) -> HashMap<String, Value> {
         let mut balances = HashMap::new();
@@ -1666,6 +1694,19 @@ mod tests {
         assert_eq!(m.get_nonce("bob"), 0);
         assert_eq!(m.increment_nonce("bob"), 1);
         assert_eq!(m.increment_nonce("bob"), 2);
+    }
+
+    #[test]
+    fn export_accounts_preserves_zero_balances_and_nonces() {
+        let mut m = fresh();
+        m.mint("alice", 500).expect("mint");
+        assert_eq!(m.increment_nonce("bob"), 1);
+
+        let accounts = m.export_accounts().expect("export accounts");
+        assert_eq!(accounts["alice"].balance, 500);
+        assert_eq!(accounts["alice"].nonce, 0);
+        assert_eq!(accounts["bob"].balance, 0);
+        assert_eq!(accounts["bob"].nonce, 1);
     }
 
     #[test]

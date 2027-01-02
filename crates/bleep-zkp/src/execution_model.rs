@@ -873,24 +873,33 @@ pub struct NativeExecution {
     pub stake_account: AccountId,
 }
 
+impl NativeTransaction {
+    /// Validate the engine-independent native transaction shape. Ledger-specific
+    /// nonce, balance, and authorization checks remain in `NativeExecution`.
+    pub fn validate_shape(&self) -> ExecutionModelResult<()> {
+        if self.version != 1 && self.version != 2 {
+            return Err(ExecutionModelError::UnsupportedTransactionVersion(self.version));
+        }
+        if self.version == 1 && self.fee != 0 {
+            return Err(ExecutionModelError::LegacyFee);
+        }
+        if self.chain_id.is_empty() {
+            return Err(ExecutionModelError::EmptyChainId);
+        }
+        if self.sender.is_empty() || self.receiver.is_empty() || self.timestamp == 0 {
+            return Err(ExecutionModelError::EmptyAccount);
+        }
+        if self.amount == 0 {
+            return Err(ExecutionModelError::ZeroAmount);
+        }
+        Ok(())
+    }
+}
+
 impl NativeExecution {
     pub fn to_diff(&self, state: &ExecutionState) -> ExecutionModelResult<ExecutionDiff> {
         let tx = &self.transaction;
-        if tx.version != 1 && tx.version != 2 {
-            return Err(ExecutionModelError::UnsupportedTransactionVersion(tx.version));
-        }
-        if tx.version == 1 && tx.fee != 0 {
-            return Err(ExecutionModelError::LegacyFee);
-        }
-        if tx.chain_id.is_empty() {
-            return Err(ExecutionModelError::EmptyChainId);
-        }
-        if tx.sender.is_empty() || tx.receiver.is_empty() || tx.timestamp == 0 {
-            return Err(ExecutionModelError::EmptyAccount);
-        }
-        if tx.amount == 0 {
-            return Err(ExecutionModelError::ZeroAmount);
-        }
+        tx.validate_shape()?;
         let sender = ExecutionState::account_id(&tx.sender);
         let current_nonce = state.accounts.get(&sender).map_or(0, |account| account.nonce);
         if current_nonce != tx.nonce {
