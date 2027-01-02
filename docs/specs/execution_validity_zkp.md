@@ -71,8 +71,10 @@ tests, benchmarks, and review gates below are complete.
   commit. `BlockchainState` performs the corresponding authoritative pre-state
   preflight for composite blocks. This is native block composition, not yet a
   general VM engine-trace proof or a full state-constrained execution AIR.
-- `execution_api` includes a small execution-proof benchmark reporting prove and
-  verify latency plus envelope/STARK sizes. Full native/VM circuit semantics,
+- `execution_api` includes a mixed native+VM multi-item proof test for ordered
+  state composition and a small benchmark reporting prove/verify latency plus
+  envelope/STARK sizes. This proof-set composition is not a live router-to-block
+  binding or recursive aggregation. Full native/VM circuit semantics,
   live VM state-diff/trace integration, recursive aggregation, complete
   block/instruction benchmarks, node release gates, and independent
   cryptographic review remain implementation work under Phases B–E.

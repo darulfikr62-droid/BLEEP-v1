@@ -462,7 +462,8 @@ impl<'a> ApiCursor<'a> {
 mod tests {
     use super::*;
     use crate::execution_model::{
-        ExecutionAccount, NativeAction, NativeExecution, NativeTransaction,
+        ExecutionAccount, ExecutionDiff, NativeAction, NativeExecution, NativeTransaction,
+        VmEngine, VmExecution,
     };
 
     fn fixture() -> (ExecutionBlockContext, ExecutionState, Vec<ExecutionItem>) {
@@ -526,6 +527,64 @@ mod tests {
         assert_eq!(decoded.public_inputs, envelope.public_inputs);
         let outcome = ExecutionProofVerifier::verify(&decoded, &context, &state, true).unwrap();
         assert_eq!(outcome.post_state, decoded.decode_payload().unwrap().after);
+    }
+
+    #[test]
+    fn mixed_native_and_vm_items_compose_sequentially() {
+        let (base_context, state, native_items) = fixture();
+        let alice = ExecutionState::account_id("alice");
+        let bob = ExecutionState::account_id("bob");
+        let mut vm_diff = ExecutionDiff {
+            gas_limit: 30_000,
+            gas_used: 21_000,
+            ..ExecutionDiff::default()
+        };
+        vm_diff.balances.insert(bob, -20);
+        vm_diff.balances.insert(alice, 20);
+        vm_diff.nonces.insert(
+            bob,
+            crate::execution_model::NonceChange {
+                old_nonce: 0,
+                new_nonce: 1,
+            },
+        );
+        let vm_item = ExecutionItem::Vm(VmExecution {
+            intent: crate::execution_model::CanonicalIntent {
+                id: [7u8; 32],
+                signature: vec![8u8; 64],
+                submitted_at: 42,
+                kind: 1,
+                target_vm: 1,
+                contract: bob,
+                gas_limit: 30_000,
+                ..Default::default()
+            },
+            engine: VmEngine::Evm,
+            diff: vm_diff,
+            output: vec![9],
+            success: true,
+        });
+        let items = vec![native_items[0].clone(), vm_item];
+        let context = ExecutionBlockContext::body_commitments(
+            base_context.chain_id,
+            base_context.block_index,
+            base_context.epoch_id,
+            base_context.shard_id,
+            base_context.blocks_per_epoch,
+            base_context.previous_block_hash,
+            base_context.block_hash,
+            base_context.validator_commitment,
+            &items,
+        )
+        .unwrap();
+        let envelope = ExecutionProofGenerator::generate(&context, &state, &items, true)
+            .expect("compose native and VM items");
+        let outcome = ExecutionProofVerifier::verify(&envelope, &context, &state, true)
+            .expect("verify composed proof");
+        assert_eq!(outcome.post_state.accounts.get(&alice).unwrap().balance, 513);
+        assert_eq!(outcome.post_state.accounts.get(&bob).unwrap().balance, 480);
+        assert_eq!(outcome.post_state.accounts.get(&bob).unwrap().nonce, 1);
+        assert!(outcome.operations.len() > 5);
     }
 
     #[test]
