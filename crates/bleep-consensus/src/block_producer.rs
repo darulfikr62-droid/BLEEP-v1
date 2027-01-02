@@ -32,6 +32,7 @@ use tracing::{debug, error, info, warn};
 
 use bleep_core::block::{Block, ConsensusMode, Transaction, SPHINCS_PK_LEN};
 use bleep_core::blockchain::Blockchain;
+use bleep_core::execution_adapter::{adapt_native_transfer, execution_state_from_manager};
 use bleep_core::transaction::{compact_transaction_size, ZKTransaction, MAX_TRANSACTION_BYTES};
 use bleep_core::transaction_pool::TransactionPool;
 use bleep_sig_availability::{broadcast_block_announcement, BlockId, GossipBroadcaster};
@@ -42,8 +43,10 @@ use bleep_state::cross_shard_transaction::{
 use bleep_state::shard_registry::{EpochId, ShardId, ShardRegistry};
 use bleep_state::state_manager::StateManager;
 use bleep_zkp::{
-    bleep_proof_options, ExtendedBlockPublicInputs, ParallelBatchSigProver, EXTENDED_STARK_MAGIC,
-    EXT_PUB_INPUTS_LEN,
+    bleep_proof_options,
+    execution_api::{ExecutionProofGenerator, ExecutionValidityEnvelope},
+    execution_model::{ExecutionItem, ExecutionState},
+    ExtendedBlockPublicInputs, ParallelBatchSigProver, EXTENDED_STARK_MAGIC, EXT_PUB_INPUTS_LEN,
 };
 use parking_lot::Mutex as PLMutex;
 
@@ -108,11 +111,7 @@ fn should_skip_block(pending_tx_count: usize, accepted_tx_count: usize) -> bool 
 }
 
 fn vm_account_bytes(address: &str) -> [u8; 32] {
-    let mut account = [0; 32];
-    let address = address.as_bytes();
-    let copied_len = address.len().min(account.len());
-    account[..copied_len].copy_from_slice(&address[..copied_len]);
-    account
+    ExecutionState::account_id(address)
 }
 
 fn view_change_timeout_reached(
@@ -155,6 +154,9 @@ pub struct ProducerConfig {
     /// Stored as Vec<u8> for uniformity; passed to `blockchain.add_block()`.
     pub validator_pk: Vec<u8>,
     pub protocol_version: u32,
+    /// Opt-in execution-validity proof composition. Legacy production remains
+    /// available when disabled; enabled blocks are verified before commit.
+    pub execution_validity_proofs: bool,
 }
 
 impl Default for ProducerConfig {
@@ -167,6 +169,7 @@ impl Default for ProducerConfig {
             validator_sk: vec![0u8; 128],
             validator_pk: vec![0u8; 64],
             protocol_version: PROTOCOL_VERSION,
+            execution_validity_proofs: false,
         }
     }
 }
@@ -346,6 +349,13 @@ impl BlockProducer {
     /// Pin transaction execution to the node's configured network chain ID.
     pub fn set_chain_id(&mut self, chain_id: impl Into<String>) {
         self.config.chain_id = chain_id.into();
+    }
+
+    /// Enable or disable execution-validity proof composition for newly
+    /// produced blocks. Verification of an existing composite block is never
+    /// disabled by this setting.
+    pub fn set_execution_validity_proofs(&mut self, enabled: bool) {
+        self.config.execution_validity_proofs = enabled;
     }
 
     /// Set the configured epoch length used for block metadata and STARK inputs.
@@ -1051,8 +1061,18 @@ impl BlockProducer {
             .validator_registry
             .as_ref()
             .map(|registry| registry.lock().clone());
+        let mut execution_before = None;
+        let mut execution_after = None;
+        let mut execution_model = None;
+        let mut execution_items: Vec<ExecutionItem> = Vec::new();
         {
             let mut state = self.state.lock();
+            if self.config.execution_validity_proofs {
+                let before = execution_state_from_manager(&state)
+                    .map_err(|error| format!("execution pre-state export failed: {error}"))?;
+                execution_model = Some(before.clone());
+                execution_before = Some(before);
+            }
             for (idx, gas, vm_ok) in &vm_results {
                 let zt = &pending[*idx];
                 if !vm_ok
@@ -1165,6 +1185,24 @@ impl BlockProducer {
                     }
                 }
 
+                // Prepare the proof transition before mutating authoritative
+                // state. If either execution fails, the item is not committed
+                // to the block witness.
+                let execution_receipt = if self.config.execution_validity_proofs {
+                    let item = adapt_native_transfer(zt)
+                        .map_err(|error| format!("native execution adaptation failed: {error}"))?;
+                    let item_index = u32::try_from(execution_items.len())
+                        .map_err(|_| "too many execution items".to_string())?;
+                    let receipt = execution_model
+                        .as_ref()
+                        .expect("execution model initialized with proof gate")
+                        .apply_item(&item, item_index)
+                        .map_err(|error| format!("native execution transition failed: {error}"))?;
+                    Some((item, receipt))
+                } else {
+                    None
+                };
+
                 // Path 1: native transfer (sender → receiver, exact amount)
                 let ok = state.apply_transfer_with_fee(
                     &zt.sender,
@@ -1198,8 +1236,42 @@ impl BlockProducer {
                     continue;
                 };
                 block_txs.push(block_tx);
+                if let Some((item, receipt)) = execution_receipt {
+                    *execution_model
+                        .as_mut()
+                        .expect("execution model initialized with proof gate") = receipt.state;
+                    execution_items.push(item);
+                }
+            }
+            if self.config.execution_validity_proofs {
+                let model = execution_model
+                    .take()
+                    .expect("execution model initialized with proof gate");
+                let authoritative_after = execution_state_from_manager(&state)
+                    .map_err(|error| format!("execution post-state export failed: {error}"))?;
+                if authoritative_after != model {
+                    return Err(
+                        "execution model and authoritative StateManager post-state diverge"
+                            .into(),
+                    );
+                }
+                execution_after = Some(model);
             }
         }
+
+        let execution_witness = if self.config.execution_validity_proofs && !block_txs.is_empty() {
+            Some((
+                execution_before
+                    .take()
+                    .expect("execution pre-state initialized with proof gate"),
+                execution_after
+                    .take()
+                    .expect("execution post-state initialized with proof gate"),
+                execution_items,
+            ))
+        } else {
+            None
+        };
 
         if locked_proposal.is_some() && block_txs.len() != pending.len() {
             return Err(format!(
@@ -1260,7 +1332,16 @@ impl BlockProducer {
                     "Prepared PBFT proposal at height {next_height} does not match replayed canonical state"
                 ));
             }
-            if !prepared.verify_zkp() {
+            let proof_valid = if let Some((before, after, _)) = execution_witness.as_ref() {
+                prepared.verify_execution_zkp_against_state(
+                    before,
+                    after,
+                    Some(self.blocks_per_epoch),
+                )
+            } else {
+                prepared.verify_zkp()
+            };
+            if !proof_valid {
                 return Err(format!(
                     "Recovered PBFT proposal at height {next_height} has an invalid STARK proof"
                 ));
@@ -1329,12 +1410,39 @@ impl BlockProducer {
                 &sal_sig_hashes,
             )
             .map_err(|e| format!("Block {} STARK generation failed: {}", next_height, e))?;
+            let proof_segment = if let Some((before, _, items)) = execution_witness.as_ref() {
+                let context = block
+                    .execution_block_context(self.blocks_per_epoch, items)
+                    .map_err(|error| format!("Block {next_height} execution context failed: {error}"))?;
+                let authentication_valid = block
+                    .transactions
+                    .iter()
+                    .all(|transaction| transaction.verify_signature());
+                let execution: ExecutionValidityEnvelope =
+                    ExecutionProofGenerator::generate(&context, before, items, authentication_valid)
+                        .map_err(|error| {
+                            format!("Block {next_height} execution proof failed: {error}")
+                        })?;
+                Block::encode_execution_block_proof(&sal_proof_bytes, &execution)
+                    .map_err(|error| format!("Block {next_height} proof composition failed: {error}"))?
+            } else {
+                sal_proof_bytes.clone()
+            };
             block.zk_proof = PoSConsensusEngine::encode_vrf_stark_envelope(
                 &vrf_output,
                 &vrf_proof,
-                &sal_proof_bytes,
+                &proof_segment,
             );
-            if !block.verify_zkp() {
+            let proof_valid = if let Some((before, after, _)) = execution_witness.as_ref() {
+                block.verify_execution_zkp_against_state(
+                    before,
+                    after,
+                    Some(self.blocks_per_epoch),
+                )
+            } else {
+                block.verify_zkp()
+            };
+            if !proof_valid {
                 return Err(format!("Block {} STARK verification failed", next_height));
             }
             let local_vrf_public_key =
@@ -1825,7 +1933,7 @@ mod real_transaction_benchmark {
         assert_eq!(tx_pool.pool_size().await, 2);
         let checkpoint = state.lock().checkpoint();
         let mut sequential_reference = StateManager::new();
-        sequential_reference.restore_checkpoint(checkpoint);
+        sequential_reference.restore_checkpoint(checkpoint.clone());
         assert!(sequential_reference.apply_transfer_with_fee(
             &sender,
             receiver,
@@ -1883,6 +1991,7 @@ mod real_transaction_benchmark {
             None,
         );
         producer.set_validator_registry(Arc::new(PLMutex::new(registry)));
+        producer.set_execution_validity_proofs(true);
 
         let finalized = producer
             .produce_one()
@@ -1915,8 +2024,8 @@ mod real_transaction_benchmark {
                 .expect("generated transaction has a signature");
             *last_tx_signature_byte ^= 1;
             assert!(
-                invalid_tx_signature_block.verify_zkp_with_blocks_per_epoch(BLOCKS_PER_EPOCH),
-                "the STARK remains valid when conventional transaction-signature data is tampered"
+                !invalid_tx_signature_block.verify_zkp_with_blocks_per_epoch(BLOCKS_PER_EPOCH),
+                "composite execution binding rejects a changed block body"
             );
             assert!(
                 !bleep_core::block_validation::BlockValidator::validate_full_block_for_network(
@@ -1933,6 +2042,16 @@ mod real_transaction_benchmark {
                 transaction.get_hash()
             );
             assert!(block.transactions[0].verify_signature());
+
+            let preflight_manager = Arc::new(PLMutex::new(StateManager::new()));
+            preflight_manager
+                .lock()
+                .restore_checkpoint(checkpoint.clone());
+            let preflight_state = BlockchainState::with_state_manager(preflight_manager);
+            preflight_state
+                .apply_block_with_epoch_length(&block, Some(BLOCKS_PER_EPOCH))
+                .expect("node preflight verifies the composite execution proof");
+
             assert_eq!(
                 block.shard_state_root,
                 hex::encode(state.lock().state_root())
@@ -1974,12 +2093,18 @@ mod real_transaction_benchmark {
     #[test]
     fn vm_transfer_accounts_match_native_addresses() {
         let address = "BLEEP1sender";
-        let account = vm_account_bytes(address);
+        assert_eq!(vm_account_bytes(address), ExecutionState::account_id(address));
 
-        assert_eq!(&account[..address.len()], address.as_bytes());
-        assert!(account[address.len()..].iter().all(|byte| *byte == 0));
         let long_address = "A".repeat(33);
-        assert_eq!(vm_account_bytes(&long_address), [b'A'; 32]);
+        let other_long_address = "A".repeat(32) + "B";
+        assert_eq!(
+            vm_account_bytes(&long_address),
+            ExecutionState::account_id(&long_address)
+        );
+        assert_ne!(
+            vm_account_bytes(&long_address),
+            vm_account_bytes(&other_long_address)
+        );
     }
 
     #[test]

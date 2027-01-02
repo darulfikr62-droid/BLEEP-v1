@@ -57,7 +57,20 @@ impl BlockchainState {
 
     /// Preflight a block against the authoritative view without mutating balances.
     pub fn apply_block(&self, block: &Block) -> Result<(), String> {
+        self.apply_block_with_epoch_length(block, None)
+    }
+
+    /// Preflight with the configured epoch length, including authoritative
+    /// snapshot verification for composite execution-proof blocks.
+    pub fn apply_block_with_epoch_length(
+        &self,
+        block: &Block,
+        expected_blocks_per_epoch: Option<u64>,
+    ) -> Result<(), String> {
         if block.transactions.is_empty() {
+            if block.has_execution_block_proof() {
+                return Err("execution proof requires a nonempty block body".into());
+            }
             return Ok(());
         }
         let state_manager = self
@@ -65,6 +78,27 @@ impl BlockchainState {
             .as_ref()
             .ok_or_else(|| "Authoritative balance view is unavailable".to_string())?;
         let state_manager = state_manager.lock();
+        if block.has_execution_block_proof() {
+            let before = crate::execution_adapter::execution_state_from_manager(&*state_manager)
+                .map_err(|error| format!("execution pre-state export failed: {error}"))?;
+            let ledger_transactions = block
+                .transactions
+                .iter()
+                .map(crate::transaction::from_block_transaction)
+                .collect::<Vec<_>>();
+            let items = crate::execution_adapter::adapt_native_transfers(&ledger_transactions)
+                .map_err(|error| format!("block transaction adaptation failed: {error}"))?;
+            let (after, _, _) = before
+                .apply_block(&items)
+                .map_err(|error| format!("execution preflight transition failed: {error}"))?;
+            if !block.verify_execution_zkp_against_state(
+                &before,
+                &after,
+                expected_blocks_per_epoch,
+            ) {
+                return Err("composite execution proof does not match authoritative state".into());
+            }
+        }
         let mut staged = HashMap::<String, Value>::new();
         for tx in &block.transactions {
             if tx.amount == 0 {
@@ -283,7 +317,7 @@ impl Blockchain {
         // This legacy chain index only performs read-only preflight where needed.
         if preflight_balances {
             let state = self.state.read().unwrap();
-            if let Err(e) = state.apply_block(&block) {
+            if let Err(e) = state.apply_block_with_epoch_length(&block, self.blocks_per_epoch) {
                 log::error!("Block {} state application failed: {}", block.index, e);
                 return false;
             }

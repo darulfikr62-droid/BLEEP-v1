@@ -760,6 +760,16 @@ impl Block {
         )))
     }
 
+    /// Return whether this block carries the versioned execution-proof segment.
+    /// Malformed segments still return `true` so callers cannot bypass the
+    /// strict verifier by treating them as legacy proofs.
+    pub fn has_execution_block_proof(&self) -> bool {
+        self.protocol_version >= 5
+            && self.vrf_stark_proof_parts().is_some_and(|(_, _, segment)| {
+                segment.starts_with(EXECUTION_BLOCK_PROOF_MAGIC)
+            })
+    }
+
     fn execution_block_proof_bytes(&self) -> Result<Option<&[u8]>, String> {
         if self.protocol_version < 5 {
             return Ok(None);
@@ -778,6 +788,34 @@ impl Block {
         decoded
             .try_into()
             .map_err(|_| "block hash must contain exactly 32 bytes".to_string())
+    }
+
+    /// Derive the execution-proof context from this exact block header and the
+    /// adapted ordered body. Both production and verification call this method.
+    pub fn execution_block_context(
+        &self,
+        blocks_per_epoch: u64,
+        items: &[bleep_zkp::execution_model::ExecutionItem],
+    ) -> Result<ExecutionBlockContext, String> {
+        if blocks_per_epoch == 0 {
+            return Err("blocks_per_epoch must be positive".into());
+        }
+        let signer = self
+            .validator_signature
+            .get(..SPHINCS_PK_LEN)
+            .ok_or_else(|| "block signer public key is missing".to_string())?;
+        ExecutionBlockContext::body_commitments(
+            ExecutionState::chain_id_commitment(&self.chain_id),
+            self.index,
+            self.epoch_id,
+            self.shard_id,
+            blocks_per_epoch,
+            Self::decode_execution_block_hash(&self.previous_hash)?,
+            self.compute_hash_bytes(),
+            Sha3_256::digest(signer).into(),
+            items,
+        )
+        .map_err(|error| format!("execution context derivation failed: {error}"))
     }
 
     fn verify_execution_block_envelope(
@@ -819,22 +857,7 @@ impl Block {
         {
             return Err("execution proof epoch configuration mismatch".into());
         }
-        let signer = self
-            .validator_signature
-            .get(..SPHINCS_PK_LEN)
-            .ok_or_else(|| "block signer public key is missing".to_string())?;
-        let context = ExecutionBlockContext::body_commitments(
-            ExecutionState::chain_id_commitment(&self.chain_id),
-            self.index,
-            self.epoch_id,
-            self.shard_id,
-            blocks_per_epoch,
-            Self::decode_execution_block_hash(&self.previous_hash)?,
-            self.compute_hash_bytes(),
-            Sha3_256::digest(signer).into(),
-            &items,
-        )
-        .map_err(|error| format!("execution context derivation failed: {error}"))?;
+        let context = self.execution_block_context(blocks_per_epoch, &items)?;
         ExecutionProofVerifier::verify(envelope, &context, &payload.before, true)
             .map_err(|error| format!("execution proof verification failed: {error}"))?;
         if expected_before.is_some_and(|before| &payload.before != before) {
