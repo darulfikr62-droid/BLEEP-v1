@@ -62,12 +62,14 @@ jobs:
           state_status=0
           vm_status=0
           consensus_status=0
+          producer_status=0
           cargo test --quiet --locked -p bleep-zkp --lib execution -- --test-threads=1 --nocapture > focused.zkp.raw 2>&1 || zkp_status=$?
           cargo test --quiet --locked -p bleep-core --lib execution -- --test-threads=1 --nocapture > focused.core.raw 2>&1 || core_status=$?
           cargo test --quiet --locked -p bleep-state --lib export_accounts -- --test-threads=1 --nocapture > focused.state.raw 2>&1 || state_status=$?
           cargo test --quiet --locked -p bleep-vm --lib execution_encoding -- --test-threads=1 --nocapture > focused.vm.raw 2>&1 || vm_status=$?
           cargo test --quiet --locked -p bleep-consensus --lib vm_execution_adapter -- --test-threads=1 --nocapture > focused.consensus.raw 2>&1 || consensus_status=$?
-          cat focused.zkp.raw focused.core.raw focused.state.raw focused.vm.raw focused.consensus.raw > focused.raw
+          cargo test --quiet --locked -p bleep-consensus --lib execution_proofs_match_sequential_state_reference -- --test-threads=1 --nocapture > focused.producer.raw 2>&1 || producer_status=$?
+          cat focused.zkp.raw focused.core.raw focused.state.raw focused.vm.raw focused.consensus.raw focused.producer.raw > focused.raw
           grep -E '^[^ :]+:[0-9]+(:[0-9]+)?: (error|warning)|^error(\[|:)|^failures:|^test result:' focused.raw > focused.txt || true
           echo "focused diagnostic lines: $(wc -l < focused.txt)"
           cat focused.txt
@@ -81,8 +83,12 @@ jobs:
             echo "$state_status" > focused.status
           elif [ "$vm_status" -ne 0 ]; then
             echo "$vm_status" > focused.status
-          else
+          elif [ "$consensus_status" -ne 0 ]; then
             echo "$consensus_status" > focused.status
+          elif [ "$producer_status" -ne 0 ]; then
+            echo "$producer_status" > focused.status
+          else
+            echo 0 > focused.status
           fi
           exit 0
 
@@ -106,7 +112,7 @@ jobs:
           import re
 
           chunks = []
-          for name in ("focused.zkp.raw", "focused.core.raw", "focused.state.raw", "focused.vm.raw", "focused.consensus.raw"):
+          for name in ("focused.zkp.raw", "focused.core.raw", "focused.state.raw", "focused.vm.raw", "focused.consensus.raw", "focused.producer.raw"):
               path = Path(name)
               if not path.exists():
                   continue
@@ -185,6 +191,7 @@ jobs:
             focused.state.raw
             focused.vm.raw
             focused.consensus.raw
+            focused.producer.raw
             focused.status
           retention-days: 3
 
