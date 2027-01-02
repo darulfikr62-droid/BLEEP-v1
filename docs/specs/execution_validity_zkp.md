@@ -53,6 +53,10 @@ tests, benchmarks, and review gates below are complete.
 - `bleep-vm/src/execution_encoding.rs` adds a separate versioned deterministic
   intent encoding with explicit proof context and sorted hints. It does not
   change legacy intent signatures or connect a live VM result to a proof.
+- `bleep-consensus/src/vm_execution_adapter.rs` converts VM state diffs against
+  an execution pre-state, derives old code, checks gas/supply invariants, and
+  applies the converted transition to a cloned state. It is not yet a live
+  router-to-block proof binding.
 - The new types are not connected to block production or `Block::verify_zkp()`.
   Full native/VM semantics, live state-diff integration, block aggregation,
   composition, benchmarks, and node/protocol-version gates remain implementation

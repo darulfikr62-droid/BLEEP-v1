@@ -15,6 +15,7 @@ pub mod recovery_controller;
 pub mod self_healing_orchestrator;
 pub mod slashing_engine;
 pub mod validator_identity;
+pub mod vm_execution_adapter;
 
 // === Cleanup PR-2: previously-orphaned modules (integrated) ===
 pub mod ai_advisory;
