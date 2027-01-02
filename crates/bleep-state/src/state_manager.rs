@@ -1339,7 +1339,9 @@ impl StateManager {
             accounts.insert(address, account);
         }
         for (address, entry) in &self.cache {
-            accounts.insert(address.clone(), entry.state.clone());
+            if entry.dirty {
+                accounts.insert(address.clone(), entry.state.clone());
+            }
         }
         Ok(accounts)
     }
@@ -1707,6 +1709,19 @@ mod tests {
         assert_eq!(accounts["alice"].nonce, 0);
         assert_eq!(accounts["bob"].balance, 0);
         assert_eq!(accounts["bob"].nonce, 1);
+    }
+
+    #[test]
+    fn export_accounts_ignores_read_only_cache_entries() {
+        let mut m = fresh();
+        m.mint("alice", 1).expect("mint");
+        assert_eq!(m.get_balance("missing"), 0);
+        assert_eq!(m.get_nonce("also-missing"), 0);
+
+        let accounts = m.export_accounts().expect("export accounts");
+        assert!(accounts.contains_key("alice"));
+        assert!(!accounts.contains_key("missing"));
+        assert!(!accounts.contains_key("also-missing"));
     }
 
     #[test]

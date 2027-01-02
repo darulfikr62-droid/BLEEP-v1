@@ -16,7 +16,9 @@ use bleep_zkp::execution_model::{
 use thiserror::Error;
 
 use crate::execution::{canonical_execution_transaction, ExecutionEncodingError};
-use crate::transaction::ZKTransaction;
+use crate::transaction::{
+    parse_validator_stake_receiver, transaction_execution_receiver, ZKTransaction,
+};
 
 /// The fee recipient used by `StateManager::apply_transfer_with_fee`.
 pub const CORE_FEE_TREASURY_ADDRESS: &str = "bleep:treasury:transaction-fees";
@@ -33,6 +35,10 @@ pub enum ExecutionAdapterError {
     UnsupportedCodeState(String),
     #[error("native transfer signature is missing")]
     MissingSignature,
+    #[error("validator-stake transactions require a dedicated execution adapter")]
+    UnsupportedValidatorStake,
+    #[error("invalid native transfer receiver: {0}")]
+    InvalidReceiver(String),
 }
 
 pub type ExecutionAdapterResult<T> = Result<T, ExecutionAdapterError>;
@@ -48,6 +54,24 @@ pub fn adapt_native_transfer(
 ) -> ExecutionAdapterResult<ExecutionItem> {
     if transaction.signature.is_empty() {
         return Err(ExecutionAdapterError::MissingSignature);
+    }
+    match parse_validator_stake_receiver(&transaction.receiver) {
+        Ok(Some(_)) => return Err(ExecutionAdapterError::UnsupportedValidatorStake),
+        Ok(None) => {}
+        Err(error) => return Err(ExecutionAdapterError::InvalidReceiver(error)),
+    }
+    // Use the same receiver rules as block admission. In particular, a
+    // self-transfer is not silently converted into a no-op balance update.
+    let execution_receiver = transaction_execution_receiver(
+        &transaction.sender,
+        &transaction.receiver,
+        transaction.timestamp,
+    )
+    .map_err(ExecutionAdapterError::InvalidReceiver)?;
+    if execution_receiver != transaction.receiver {
+        return Err(ExecutionAdapterError::InvalidReceiver(
+            "execution receiver differs from the canonical transfer receiver".into(),
+        ));
     }
     let native = NativeTransaction {
         version: transaction.version,
@@ -209,6 +233,34 @@ mod tests {
         assert!(matches!(
             execution_state_from_accounts(accounts, 1),
             Err(ExecutionAdapterError::UnsupportedCodeState(address)) if address == "contract"
+        ));
+    }
+
+    #[test]
+    fn adapter_rejects_non_transfer_receivers() {
+        let mut self_transfer = transaction(0);
+        self_transfer.receiver = self_transfer.sender.clone();
+        assert!(matches!(
+            adapt_native_transfer(&self_transfer),
+            Err(ExecutionAdapterError::InvalidReceiver(_))
+        ));
+
+        let mut malformed = transaction(0);
+        malformed.receiver = "bleep:validator-stake:v1:not-hex".into();
+        assert!(matches!(
+            adapt_native_transfer(&malformed),
+            Err(ExecutionAdapterError::InvalidReceiver(_))
+        ));
+
+        let mut stake = transaction(0);
+        stake.receiver = bleep_crypto::tx_signer::validator_stake_receiver(
+            "validator",
+            &vec![1u8; 1568],
+            &[2u8; 32],
+        );
+        assert!(matches!(
+            adapt_native_transfer(&stake),
+            Err(ExecutionAdapterError::UnsupportedValidatorStake)
         ));
     }
 
