@@ -15,8 +15,8 @@ use crate::execution_circuit::{
     EXECUTION_VALIDITY_STATEMENT_VERSION,
 };
 use crate::execution_model::{
-    operations_commitment, ExecutionItem, ExecutionModelError, ExecutionModelResult,
-    ExecutionState, EXECUTION_MAX_OPERATIONS,
+    operations_commitment, ExecutionItem, ExecutionModelError, ExecutionState,
+    EXECUTION_MAX_OPERATIONS,
 };
 
 pub const EXECUTION_PAYLOAD_MAX_BYTES: usize = 16 * 1024 * 1024;
@@ -76,6 +76,7 @@ pub struct ExecutionBlockContext {
 
 impl ExecutionBlockContext {
     /// Derive the two body commitments from the exact ordered items.
+    #[allow(clippy::too_many_arguments)]
     pub fn body_commitments(
         chain_id: [u8; 32],
         block_index: u64,

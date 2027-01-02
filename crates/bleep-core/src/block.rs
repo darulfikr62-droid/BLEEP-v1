@@ -74,6 +74,7 @@ pub const VRF_STARK_ENVELOPE_HEADER_LEN: usize =
 /// encodings remain unchanged.
 pub const EXECUTION_BLOCK_PROOF_MAGIC: &[u8] = b"BLEEP_EXEC_BLOCK_V1";
 const EXECUTION_BLOCK_PROOF_HEADER_LEN: usize = EXECUTION_BLOCK_PROOF_MAGIC.len() + 8;
+type ExecutionBlockProofParts<'a> = (&'a [u8], &'a [u8]);
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Transaction {
@@ -725,7 +726,7 @@ impl Block {
 
     fn split_execution_block_proof(
         bytes: &[u8],
-    ) -> Result<Option<(&[u8], &[u8])>, String> {
+    ) -> Result<Option<ExecutionBlockProofParts<'_>>, String> {
         if !bytes.starts_with(EXECUTION_BLOCK_PROOF_MAGIC) {
             return Ok(None);
         }
@@ -1336,7 +1337,7 @@ mod tests {
 
     #[test]
     fn execution_block_proof_framing_rejects_truncation_and_trailing_bytes() {
-        let extended = [EXTENDED_STARK_MAGIC.as_slice(), &[1, 2, 3]].concat();
+        let extended = [EXTENDED_STARK_MAGIC, &[1, 2, 3]].concat();
         let execution = b"execution-envelope";
         let mut encoded = Vec::new();
         encoded.extend_from_slice(EXECUTION_BLOCK_PROOF_MAGIC);

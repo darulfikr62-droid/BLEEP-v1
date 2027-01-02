@@ -10,7 +10,7 @@ use thiserror::Error;
 
 use crate::block::Transaction;
 use crate::transaction::{
-    from_block_transaction, ZKTransaction, MAX_TRANSACTION_AMOUNT, MAX_TRANSACTION_BYTES,
+    from_block_transaction, ZKTransaction, MAX_TRANSACTION_BYTES,
 };
 
 pub const EXECUTION_TRANSACTION_DOMAIN: &[u8] = b"BLEEP:EXECUTION:TRANSACTION:V1\0";

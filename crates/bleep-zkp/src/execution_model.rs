@@ -1001,7 +1001,7 @@ pub enum VmEngine {
 /// Deterministic, versioned intent fields used by the execution-proof adapter.
 /// UUIDv4 and host timestamps are not accepted as proof identifiers: callers
 /// must supply the committed 32-byte identifier and explicit timestamp.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CanonicalIntent {
     pub id: [u8; 32],
     pub signer: AccountId,
@@ -1033,41 +1033,6 @@ pub struct CanonicalIntent {
     pub post_verify_wasm: Option<Vec<u8>>,
 }
 
-impl Default for CanonicalIntent {
-    fn default() -> Self {
-        Self {
-            id: [0u8; 32],
-            signer: [0u8; 32],
-            signer_pubkey: Vec::new(),
-            signature: Vec::new(),
-            nonce: 0,
-            submitted_at: 0,
-            source_chain: 0,
-            priority: 0,
-            kind: 0,
-            target_vm: 0,
-            contract: [0u8; 32],
-            calldata: Vec::new(),
-            bytecode: Vec::new(),
-            init_args: Vec::new(),
-            gas_limit: 0,
-            value: 0,
-            salt: None,
-            memo: None,
-            hints: BTreeMap::new(),
-            abi: None,
-            destination_chain: 0,
-            bridge_value: 0,
-            relay_fee: 0,
-            require_zk_proof: false,
-            proof_bytes: Vec::new(),
-            public_inputs: Vec::new(),
-            vk_id: String::new(),
-            post_verify_wasm: None,
-        }
-    }
-}
-
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct VmExecution {
     pub intent: CanonicalIntent,
@@ -1077,6 +1042,9 @@ pub struct VmExecution {
     pub success: bool,
 }
 
+// Keep the public envelope representation stable; boxing here would change the
+// execution-item API and serialized witness shape without adding proof strength.
+#[allow(clippy::large_enum_variant)]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ExecutionItem {
     Native(NativeExecution),
@@ -1216,7 +1184,7 @@ fn merkle_root(domain: &[u8], leaves: Vec<Word>) -> Word {
     }
     let mut level = leaves;
     while level.len() > 1 {
-        let mut next = Vec::with_capacity((level.len() + 1) / 2);
+        let mut next = Vec::with_capacity(level.len().div_ceil(2));
         for pair in level.chunks(2) {
             if pair.len() == 1 {
                 next.push(pair[0]);

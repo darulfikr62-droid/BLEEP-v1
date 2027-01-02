@@ -79,7 +79,7 @@ impl BlockchainState {
             .ok_or_else(|| "Authoritative balance view is unavailable".to_string())?;
         let state_manager = state_manager.lock();
         if block.has_execution_block_proof() {
-            let before = crate::execution_adapter::execution_state_from_manager(&*state_manager)
+            let before = crate::execution_adapter::execution_state_from_manager(&state_manager)
                 .map_err(|error| format!("execution pre-state export failed: {error}"))?;
             let ledger_transactions = block
                 .transactions

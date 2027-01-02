@@ -313,6 +313,7 @@ fn target_vm_tag(target: &TargetVm) -> VmExecutionAdapterResult<u8> {
 /// the caller must still perform conventional intent authentication. The
 /// identifier and timestamp must be explicit, deterministic proof context, and
 /// the intent gas limit must be the same limit used for diff conversion.
+#[allow(clippy::too_many_arguments)]
 pub fn execution_item_from_vm(
     state: &ExecutionState,
     intent: CanonicalIntent,
